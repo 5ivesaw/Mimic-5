@@ -1,0 +1,344 @@
+"""Configuration: typed dataclasses, TOML load/save, per-OS directories.
+
+Everything has a sensible default, so a missing config file is fine. The
+``MIMIC5_HOME`` environment variable relocates *all* state (config, data,
+runtime) under one folder, which gives a portable install and makes the test
+suite hermetic.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tomllib
+from dataclasses import dataclass, field, fields, is_dataclass
+from pathlib import Path
+from typing import Any
+
+from mimic5 import APP_NAME, APP_SLUG
+
+# --------------------------------------------------------------------------- paths
+
+
+def _home_override() -> Path | None:
+    v = os.environ.get("MIMIC5_HOME")
+    return Path(v).expanduser() if v else None
+
+
+def config_dir() -> Path:
+    ho = _home_override()
+    if ho:
+        return ho / "config"
+    if sys.platform == "win32":
+        return Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming") / APP_NAME
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / APP_NAME
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / APP_SLUG
+
+
+def data_dir() -> Path:
+    ho = _home_override()
+    if ho:
+        return ho / "data"
+    if sys.platform == "win32":
+        return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / APP_NAME
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / APP_NAME
+    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / APP_SLUG
+
+
+def models_root() -> Path:
+    """Where speech / embedding models live. ``MIMIC5_MODELS_DIR`` overrides (CI, portable installs)."""
+    v = os.environ.get("MIMIC5_MODELS_DIR")
+    d = Path(v).expanduser() if v else data_dir() / "models"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def bundled_models_dir() -> Path | None:
+    """The ``models/`` folder shipped next to a frozen (PyInstaller) build, if there is one."""
+    if getattr(sys, "frozen", False):
+        p = Path(sys.executable).resolve().parent / "models"
+        if p.is_dir():
+            return p
+    return None
+
+
+def model_roots() -> list[Path]:
+    """Every folder searched for models: the user's own first (downloads land there), then the bundled one."""
+    roots = [models_root()]
+    b = bundled_models_dir()
+    if b is not None and b not in roots:
+        roots.append(b)
+    return roots
+
+
+def runtime_dir() -> Path:
+    d = data_dir() / "run"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def default_config_path() -> Path:
+    return config_dir() / "config.toml"
+
+
+# --------------------------------------------------------------------------- sections
+
+
+@dataclass
+class GeneralCfg:
+    profile: str = "default"  # separate clip banks: one per lobby / friend group
+    language: str = "en"  # selects tokenizer rules + thesaurus; ASR model is set in [asr]
+    log_level: str = "INFO"
+
+
+@dataclass
+class AudioCfg:
+    backend: str = "auto"  # auto | pulse | soundcard | files
+    capture_source: str = "auto"  # what to listen to; "auto" = monitor of your default output
+    mic_source: str = "auto"  # your real mic (voice-puppet mode only)
+    output_sink: str = "auto"  # where Mimic talks; "auto" = the Mimic-5 virtual mic / VB-Cable
+    output_rate: int = 48000
+    block_ms: int = 20
+    cooldown_ms: int = 120  # half-duplex guard after Mimic stops talking
+    create_virtual_devices: bool = True  # Linux: create the virtual mic on start
+    keep_virtual_devices: bool = False  # Linux: leave it loaded when Mimic exits
+    monitor_self: bool = False  # Linux: also play Mimic's voice in your headphones
+
+
+@dataclass
+class StorageCfg:
+    cap_mb: int = 200  # hard ceiling for live audio on disk
+    format: str = "mulaw12k"  # pcm16k | mulaw16k | mulaw12k | mulaw8k
+    slots_per_text: int = 5  # max variants kept for each word/phrase
+    retention_days: int = 0  # 0 = keep until evicted by the cap; >0 = expire unpinned clips
+    cache_mb: int = 32  # decoded-clip LRU cache
+
+
+@dataclass
+class AsrCfg:
+    backend: str = "vosk"
+    model: str = "default-en"  # a name under <data>/models, or an absolute path
+    min_word_conf: float = 0.45
+    max_backlog_s: float = 45.0  # drop oldest utterances when the CPU cannot keep up
+
+
+@dataclass
+class VadCfg:
+    margin_db: float = 11.0  # speech must exceed the tracked noise floor by this much
+    abs_min_db: float = -55.0  # ...and this absolute level (speech-band dBFS)
+    onset_ms: int = 60
+    hang_ms: int = 420  # silence that ends an utterance
+    preroll_ms: int = 160
+    min_speech_ms: int = 220
+    max_utt_s: float = 14.0
+    min_voiced_ratio: float = 0.10  # reject utterances with no voiced frames (explosions, music hits)
+
+
+@dataclass
+class SlicerCfg:
+    min_gap_ms: float = 25.0  # a pause at least this long is a clean boundary...
+    gap_depth: float = 0.55  # ...as long as the energy there really dipped this low
+    dip_ratio: float = 0.25  # an energy dip this deep is clean even with zero pause (stops, plosives)
+    max_chain: int = 4  # longest locked phrase (words glued by coarticulation)
+    min_clip_ms: float = 70.0
+    max_clip_ms: float = 2200.0
+    refine_ms: float = 40.0  # how far boundaries may be nudged to the true energy edge
+    min_clip_db: float = -52.0
+    max_flatness: float = 0.55  # reject noise-like clips (explosions, wind)
+    forced_cuts: bool = True  # also keep single words cut out of a locked phrase (lower priority fallback)
+    edge_pad_ms: float = 12.0  # room-tone kept on each side of a clean pause so cuts do not sound gated
+
+
+@dataclass
+class SynthCfg:
+    target_dbfs: float = -20.0
+    max_gain_db: float = 12.0  # never boost a quiet clip more than this (no noise blow-ups)
+    min_gain_db: float = -14.0
+    gap_ms: float = 28.0  # breathing room between clips taken from different places
+    crossfade_ms: float = 8.0
+    fade_ms: float = 4.0
+    natural_gap_max_ms: float = 220.0
+    lead_ms: float = 12.0
+    tail_ms: float = 40.0
+
+
+@dataclass
+class PlannerCfg:
+    mode: str = "natural"  # natural | mimic | chaos | low | high | random
+    speaker: str = ""  # target for `mimic` mode ("" = whoever spoke last)
+    mimic_strict: bool = False  # mimic mode: skip words the target never said instead of borrowing another voice
+    min_similarity: float = 0.62  # below this a substitute word is not used
+    substitute: bool = True
+    skip_missing: bool = True  # silently drop words with no usable clip
+    max_span: int = 5
+    candidates_per_span: int = 6
+    recent_window_s: float = 20.0
+    seed: int = 0  # 0 = nondeterministic
+    low_hz: float = 135.0  # `low` mode prefers clips whose pitch is at/below this
+    high_hz: float = 175.0  # `high` mode prefers clips whose pitch is at/above this
+
+
+@dataclass
+class PuppetCfg:
+    enabled: bool = False  # open your real mic and speak through Mimic (push-to-talk)
+    preroll_ms: int = 300
+    max_s: float = 12.0
+
+
+@dataclass
+class ControlCfg:
+    host: str = "127.0.0.1"
+    port: int = 47770
+    max_chars: int = 400
+    rate_limit_per_s: float = 6.0
+    token: str = ""  # if set, JSON commands must carry {"token": ...}
+
+
+@dataclass
+class SpeakerCfg:
+    enabled: bool = True
+    threshold: float = 1.0  # distance above which a voice is treated as a new person (heuristic: pitch + timbre)
+    max_speakers: int = 24
+
+
+@dataclass
+class UiCfg:
+    theme: str = "dark"
+    pill_pinned: bool = False  # keep the quick-type pill on screen after sending
+    pill_hotkey: str = "ctrl+alt+space"  # Windows / X11 only; on Wayland bind `mimic5 quick` in your compositor
+    pill_x: int = -1  # -1 = bottom-centre of the primary screen
+    pill_y: int = -1
+    pill_opacity: float = 0.96
+    start_minimized: bool = False
+    tray: bool = True
+
+
+@dataclass
+class Config:
+    general: GeneralCfg = field(default_factory=GeneralCfg)
+    audio: AudioCfg = field(default_factory=AudioCfg)
+    storage: StorageCfg = field(default_factory=StorageCfg)
+    asr: AsrCfg = field(default_factory=AsrCfg)
+    vad: VadCfg = field(default_factory=VadCfg)
+    slicer: SlicerCfg = field(default_factory=SlicerCfg)
+    synth: SynthCfg = field(default_factory=SynthCfg)
+    planner: PlannerCfg = field(default_factory=PlannerCfg)
+    puppet: PuppetCfg = field(default_factory=PuppetCfg)
+    control: ControlCfg = field(default_factory=ControlCfg)
+    speakers: SpeakerCfg = field(default_factory=SpeakerCfg)
+    ui: UiCfg = field(default_factory=UiCfg)
+
+    # ------------------------------------------------------------------ helpers
+    def profile_dir(self) -> Path:
+        name = "".join(c for c in self.general.profile if c.isalnum() or c in "-_") or "default"
+        d = data_dir() / "profiles" / name
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def models_dir(self) -> Path:
+        return models_root()
+
+    def to_dict(self) -> dict[str, dict[str, Any]]:
+        return {f.name: {g.name: getattr(getattr(self, f.name), g.name) for g in fields(getattr(self, f.name))}
+                for f in fields(self)}
+
+    def apply(self, data: dict[str, Any]) -> list[str]:
+        """Merge a nested dict into this config. Returns a list of warnings."""
+        warnings: list[str] = []
+        for section, values in data.items():
+            sec = getattr(self, section, None)
+            if sec is None or not is_dataclass(sec) or not isinstance(values, dict):
+                warnings.append(f"unknown config section [{section}]")
+                continue
+            names = {f.name: f for f in fields(sec)}
+            for key, val in values.items():
+                if key not in names:
+                    warnings.append(f"unknown key {section}.{key}")
+                    continue
+                default = getattr(sec, key)
+                try:
+                    setattr(sec, key, _coerce(val, default))
+                except (TypeError, ValueError):
+                    warnings.append(f"bad value for {section}.{key}: {val!r}")
+        return warnings
+
+    # ------------------------------------------------------------------ io
+    @classmethod
+    def load(cls, path: str | os.PathLike[str] | None = None) -> Config:
+        cfg = cls()
+        p = Path(path) if path else default_config_path()
+        if p.is_file():
+            try:
+                with p.open("rb") as fh:
+                    cfg.apply(tomllib.load(fh))
+            except (tomllib.TOMLDecodeError, OSError) as exc:  # a broken file must never brick the app
+                print(f"[mimic5] ignoring unreadable config {p}: {exc}", file=sys.stderr)
+        return cfg
+
+    def save(self, path: str | os.PathLike[str] | None = None) -> Path:
+        p = Path(path) if path else default_config_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(dump_toml(self), encoding="utf-8")
+        return p
+
+
+def _coerce(val: Any, default: Any) -> Any:
+    if isinstance(default, bool):
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str) and val.lower() in {"true", "false", "1", "0", "yes", "no", "on", "off"}:
+            return val.lower() in {"true", "1", "yes", "on"}
+        raise ValueError(val)
+    if isinstance(default, int):
+        if isinstance(val, bool):
+            raise TypeError(val)
+        return int(val)
+    if isinstance(default, float):
+        if isinstance(val, bool):
+            raise TypeError(val)
+        return float(val)
+    if isinstance(default, str):
+        return str(val)
+    return val
+
+
+_HELP = {
+    ("general", "profile"): "name of the clip bank in use; make one per lobby / friend group",
+    ("audio", "capture_source"): '"auto" = what you hear (monitor of the default output)',
+    ("audio", "output_sink"): '"auto" = the Mimic-5 virtual microphone',
+    ("audio", "monitor_self"): "also play Mimic's voice in your own headphones (Linux)",
+    ("storage", "cap_mb"): "hard ceiling for audio on disk; oldest/lowest-value unpinned clips are evicted",
+    ("storage", "format"): "pcm16k | mulaw16k | mulaw12k | mulaw8k  (mu-law = slightly crunchy, 2-4x smaller)",
+    ("storage", "slots_per_text"): "variants kept per word/phrase (the best ones survive)",
+    ("asr", "model"): "folder name under <data>/models, or an absolute path (see `mimic models`)",
+    ("slicer", "min_gap_ms"): "pauses longer than this are clean cut points",
+    ("slicer", "dip_ratio"): "energy dip (vs. neighbours) below which a zero-gap seam is still cleanly cuttable",
+    ("slicer", "max_chain"): "most words that may be glued together by coarticulation",
+    ("planner", "mode"): "natural | mimic | chaos | low | high | random",
+    ("control", "port"): "UDP port on 127.0.0.1 for `mimic say`, the pill, and game mods",
+}
+
+
+def _toml_value(v: Any) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        return repr(v)
+    return json.dumps(str(v), ensure_ascii=False)
+
+
+def dump_toml(cfg: Config) -> str:
+    out = [f"# {APP_NAME} configuration — every key is optional; delete a line to restore its default.\n"]
+    for section, values in cfg.to_dict().items():
+        out.append(f"\n[{section}]")
+        for key, val in values.items():
+            hint = _HELP.get((section, key))
+            if hint:
+                out.append(f"# {hint}")
+            out.append(f"{key} = {_toml_value(val)}")
+    return "\n".join(out) + "\n"

@@ -1,0 +1,80 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mimic5"
+version = "0.1.0"
+description = "Mimic-5 — a real-time voice-chat ransom note. Listens to a lobby, slices what people say into word clips, and re-stitches those clips into whatever you type (or say) through a virtual microphone. No TTS model, no GPU, no cloud."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [{ name = "5ivesaw" }]
+keywords = ["voice chat", "concatenative synthesis", "unit selection", "vrchat", "discord", "audio", "prank", "tts"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Environment :: X11 Applications :: Qt",
+  "Intended Audience :: End Users/Desktop",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Multimedia :: Sound/Audio :: Speech",
+]
+# The core engine is numpy-only on purpose: it is what keeps Mimic-5 light.
+dependencies = ["numpy>=1.26"]
+
+[project.optional-dependencies]
+# Speech recognition with word timestamps (Vosk, ~40 MB model). Needed to learn from live audio.
+asr = ["vosk>=0.3.45"]
+# Desktop GUI + the pinnable quick-type pill.
+gui = ["PySide6-Essentials>=6.6"]
+# Windows / macOS audio (WASAPI loopback + virtual cable output). Linux uses pactl/parec/pacat instead.
+audio = ["soundcard>=0.4.4"]
+# Optional global hotkeys on Windows / X11 (Wayland forbids them: bind `mimic5 quick` in your compositor).
+hotkeys = ["pynput>=1.7"]
+# Optional embedding-based word substitution ("human" -> "person").
+semantic = ["model2vec>=0.3"]
+dev = ["pytest>=8", "ruff>=0.5", "pyinstaller>=6.6", "pillow>=10"]
+all = ["mimic5[asr,gui,audio,hotkeys,semantic]"]
+
+[project.scripts]
+mimic = "mimic5.cli:main"
+mimic5 = "mimic5.cli:main"
+
+[project.gui-scripts]
+mimic5-gui = "mimic5.cli:gui_main"
+
+[project.urls]
+Homepage = "https://github.com/5ivesaw/Mimic-5"
+Issues = "https://github.com/5ivesaw/Mimic-5/issues"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+mimic5 = ["assets/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+  "integration: needs real third-party engines (Vosk model, Qt); run in CI",
+  "gui: needs PySide6",
+]
+filterwarnings = ["ignore::DeprecationWarning"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["E501", "B008", "UP038", "B905"]

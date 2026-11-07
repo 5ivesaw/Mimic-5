@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Mimic-5">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#261868"/>
+      <stop offset="1" stop-color="#0c0826"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.30" cy="0.18" r="0.75">
+      <stop offset="0" stop-color="#7c3aed" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#7c3aed" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="512" height="512" rx="115" fill="url(#bg)"/>
+  <rect width="512" height="512" rx="115" fill="url(#glow)"/>
+  <rect x="3" y="3" width="506" height="506" rx="112" fill="none" stroke="#fff" stroke-opacity="0.15" stroke-width="3"/>
+  <rect x="57.5" y="210.0" width="29" height="92" rx="14.5" fill="#5eead4"/>
+  <rect x="103.5" y="168.0" width="29" height="176" rx="14.5" fill="#5eead4"/>
+  <rect x="149.5" y="125.0" width="29" height="262" rx="14.5" fill="#a78bfa"/>
+  <rect x="195.5" y="158.0" width="29" height="196" rx="14.5" fill="#a78bfa"/>
+  <rect x="241.5" y="97.0" width="29" height="318" rx="14.5" fill="#fbbf24"/>
+  <rect x="287.5" y="140.0" width="29" height="232" rx="14.5" fill="#fbbf24"/>
+  <rect x="333.5" y="178.0" width="29" height="156" rx="14.5" fill="#fb7185"/>
+  <rect x="379.5" y="149.0" width="29" height="214" rx="14.5" fill="#fb7185"/>
+  <rect x="425.5" y="204.0" width="29" height="104" rx="14.5" fill="#fb7185"/>
+  <g stroke="#fff" stroke-opacity="0.75" stroke-width="4" stroke-linecap="round" stroke-dasharray="1 12">
+  <line x1="141.0" y1="187.4" x2="141.0" y2="324.6" />
+  <line x1="233.0" y1="179.6" x2="233.0" y2="332.4" />
+  <line x1="325.0" y1="195.2" x2="325.0" y2="316.8" />
+  </g>
+</svg>

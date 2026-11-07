@@ -1,0 +1,187 @@
+name: Release
+
+# Builds standalone Mimic-5 bundles for Linux and Windows with PyInstaller and
+# publishes them to GitHub Releases.
+#
+#   * push a tag like v0.1.0            -> build + publish a release
+#   * Run workflow, with a tag filled in -> build + publish to that tag
+#   * Run workflow, tag left empty       -> build only (zips are workflow artifacts)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0). Leave empty for a test build that only produces workflow artifacts."
+        required: false
+        default: ""
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  PYTHONUTF8: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04 # oldest LTS runner => oldest glibc => runs on Debian/Fedora/Arch/Pop!_OS
+            platform: Linux-x64
+            ext: tar.gz
+            exe: mimic5
+          - os: windows-latest
+            platform: Windows-x64
+            ext: zip
+            exe: mimic5.exe
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Work out the release label
+        run: |
+          if [ -n "$TAG" ]; then LABEL="$TAG"; else LABEL="dev-${GITHUB_SHA::7}"; fi
+          echo "LABEL=$LABEL" >> "$GITHUB_ENV"
+          echo "Release label: $LABEL"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install system packages (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y espeak-ng libxcb-cursor0 libegl1 libxkbcommon-x11-0 libpulse0 libportaudio2 \
+            libpulse-dev libgl1 libdbus-1-3 libfontconfig1 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+            libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xinput0 libxcb-xfixes0
+
+      # A regular (non-editable) install: PyInstaller resolves package data and
+      # native libraries from site-packages far more reliably than from a .pth finder.
+      - name: Install Mimic-5 (all extras) and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install ".[all]" pyinstaller pytest
+
+      - name: Fetch Vosk English model
+        run: python -m mimic5 models fetch en --dest models
+      - name: Fetch Vosk speaker model
+        run: python -m mimic5 models fetch spk --dest models
+      - name: Fetch semantic model (optional)
+        continue-on-error: true
+        run: python -m mimic5 models fetch semantic --dest models
+
+      - name: Core tests
+        run: pytest -m "not integration and not gui" -v
+
+      - name: Build with PyInstaller
+        run: pyinstaller --noconfirm --clean packaging/mimic5.spec
+
+      - name: Assemble the release folder
+        run: |
+          test -d dist/mimic5
+          mkdir -p dist/mimic5/models
+          if [ -d models ]; then cp -R models/. dist/mimic5/models/; fi
+          for f in README.md LICENSE; do
+            if [ -f "$f" ]; then cp "$f" dist/mimic5/; fi
+          done
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            cp packaging/linux/install.sh packaging/linux/uninstall.sh packaging/linux/mimic5.desktop dist/mimic5/
+            chmod +x dist/mimic5/install.sh dist/mimic5/uninstall.sh dist/mimic5/mimic5 dist/mimic5/mimic5-gui
+          else
+            cp packaging/windows/README-WINDOWS.txt packaging/windows/first-run-vbcable.md dist/mimic5/
+          fi
+          du -sh dist/mimic5
+          ls -la dist/mimic5
+
+      # The smoke tests run the *frozen* executable, so a missing native library,
+      # data file or hidden import shows up here instead of on a user's machine.
+      - name: Smoke test the built executable
+        run: |
+          EXE="dist/mimic5/${{ matrix.exe }}"
+          "$EXE" --version
+          "$EXE" doctor --offline || echo "::warning::doctor reported problems (expected on a runner without audio hardware)"
+          "$EXE" selftest
+
+      - name: Package (Linux .tar.gz)
+        if: runner.os == 'Linux'
+        run: |
+          STAGE="Mimic-5-${LABEL}-${{ matrix.platform }}"
+          mkdir -p stage
+          cp -R dist/mimic5 "stage/$STAGE"
+          tar -C stage -czf "$STAGE.tar.gz" "$STAGE"
+          ls -lh "$STAGE.tar.gz"
+
+      - name: Package (Windows .zip)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $stage = "Mimic-5-$($env:LABEL)-${{ matrix.platform }}"
+          New-Item -ItemType Directory -Force -Path stage | Out-Null
+          Copy-Item -Recurse -Force dist/mimic5 "stage/$stage"
+          Push-Location stage
+          Compress-Archive -Path $stage -DestinationPath "../$stage.zip" -CompressionLevel Optimal
+          Pop-Location
+          Get-Item "$stage.zip" | Select-Object Name, Length
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: Mimic-5-*-${{ matrix.platform }}.${{ matrix.ext }}
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: ${{ startsWith(github.ref, 'refs/tags/') || inputs.tag != '' }}
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: out
+
+      - name: Checksums
+        run: |
+          cd out
+          ls -lh
+          sha256sum Mimic-5-* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create / update the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: Mimic-5 ${{ env.TAG }}
+          body_path: packaging/release-body.md
+          generate_release_notes: true
+          prerelease: ${{ contains(env.TAG, '-') }}
+          files: |
+            out/Mimic-5-*
+            out/SHA256SUMS

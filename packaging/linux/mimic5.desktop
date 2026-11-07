@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Mimic-5
+GenericName=Voice remixer
+Comment=Rebuild your sentences from the words everyone else just said
+Exec=@EXEC@
+Icon=@ICON@
+Terminal=false
+Categories=AudioVideo;Audio;Utility;
+Keywords=voice;discord;mimic;microphone;proximity;
+StartupNotify=false
+Actions=quick;
+
+[Desktop Action quick]
+Name=Quick type
+Exec=@EXEC@ --pill

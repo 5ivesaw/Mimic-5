@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  # ------------------------------------------------------------------ lint (never blocks)
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-latest
+    continue-on-error: true # style findings must never turn the whole workflow red
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ruff
+        run: python -m pip install ruff
+      - name: ruff check
+        run: ruff check src tests
+
+  # ------------------------------------------------------------------ core tests (numpy only)
+  test:
+    name: Core tests (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.11", "3.13"]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: "Install (core only: numpy + pytest)"
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e . pytest
+      - name: Unit tests
+        run: pytest -m "not integration and not gui" -v
+      - name: "Synthetic end-to-end self-test (no audio hardware, no models)"
+        run: python -m mimic5 selftest
+
+  # ------------------------------------------------------------------ integration: real Vosk + Qt (offscreen)
+  integration:
+    name: Integration + GUI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            shots: gui-screenshots
+          - os: windows-latest
+            shots: gui-screenshots-windows
+    defaults:
+      run:
+        shell: bash
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install system packages (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y espeak-ng libxcb-cursor0 libegl1 libxkbcommon-x11-0 libpulse0 libportaudio2
+      - name: Install Mimic-5 with asr + gui + audio extras
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[asr,gui,audio]" pytest
+      - name: Prepare directories and environment
+        run: |
+          mkdir -p "$RUNNER_TEMP/models" "$RUNNER_TEMP/shots"
+          echo "MIMIC5_MODELS_DIR=$RUNNER_TEMP/models" >> "$GITHUB_ENV"
+          echo "MIMIC5_SHOT_DIR=$RUNNER_TEMP/shots" >> "$GITHUB_ENV"
+      - name: Fetch Vosk English model
+        run: python -m mimic5 models fetch en --dest "$RUNNER_TEMP/models"
+      - name: Fetch Vosk speaker model (optional)
+        continue-on-error: true
+        run: python -m mimic5 models fetch spk --dest "$RUNNER_TEMP/models"
+      - name: Integration + GUI tests
+        run: pytest -m "integration or gui" -v
+      - name: Upload GUI screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.shots }}
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore
