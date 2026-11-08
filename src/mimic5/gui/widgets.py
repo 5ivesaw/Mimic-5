@@ -93,23 +93,23 @@ class Orb(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
         grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
-        grad.setColorAt(0.0, QColor(58, 38, 150))
-        grad.setColorAt(1.0, QColor(14, 9, 44))
+        grad.setColorAt(0.0, QColor(49, 46, 129))
+        grad.setColorAt(1.0, QColor(15, 23, 42))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QBrush(grad))
         p.drawEllipse(rect)
         if self._state == "speaking":
-            ring = QColor(167, 139, 250, int(110 + 100 * (0.5 + 0.5 * math.sin(self._phase))))
+            ring = QColor(56, 189, 248, int(130 + 110 * (0.5 + 0.5 * math.sin(self._phase))))
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(QPen(ring, 2.0))
+            p.setPen(QPen(ring, 2.2))
             p.drawEllipse(rect)
         elif self._flash > 0.03:
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(QPen(QColor(94, 234, 212, int(200 * self._flash)), 2.0))
+            p.setPen(QPen(QColor(52, 211, 153, int(230 * self._flash)), 2.2))
             p.drawEllipse(rect)
         else:
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(QPen(QColor(255, 255, 255, 40), 1.0))
+            p.setPen(QPen(QColor(148, 163, 184, 110), 1.2))
             p.drawEllipse(rect)
 
         n = len(self.BARS)
@@ -120,7 +120,7 @@ class Orb(QWidget):
         cy = rect.center().y()
         max_h = rect.height() * 0.60
         p.setPen(Qt.PenStyle.NoPen)
-        dim = 1.0 if self._state not in ("paused", "deaf") else 0.45
+        dim = 1.0 if self._state not in ("paused", "deaf") else 0.50
         for i, (frac, ci) in enumerate(self.BARS):
             wob = 1.0 + 0.45 * self._energy * math.sin(self._phase + i * 1.15)
             h = max(bw, min(rect.height() * 0.80, max_h * frac * wob))
@@ -140,7 +140,7 @@ class LevelMeter(QWidget):
     def __init__(self, theme: str = "dark", parent: QWidget | None = None):
         super().__init__(parent)
         self.theme = theme
-        self.setMinimumHeight(18)
+        self.setMinimumHeight(20)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._v = 0.0
         self._peak = 0.0
@@ -166,9 +166,9 @@ class LevelMeter(QWidget):
         pal = palette(self.theme)
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        r = QRectF(self.rect()).adjusted(0.5, 3.5, -0.5, -3.5)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(qcolor(pal["surface2"]))
+        r = QRectF(self.rect()).adjusted(1.0, 3.5, -1.0, -3.5)
+        p.setPen(QPen(qcolor(pal["border"]), 1.0))
+        p.setBrush(qcolor(pal["bg2"]))
         p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
         if self._v > 0.003 and not self._muted:
             w = max(r.height(), r.width() * self._v)
@@ -178,11 +178,12 @@ class LevelMeter(QWidget):
             g.setColorAt(0.62, QColor(*VOICE_COLOURS[1]))
             g.setColorAt(0.85, QColor(*VOICE_COLOURS[2]))
             g.setColorAt(1.0, QColor(*VOICE_COLOURS[3]))
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QBrush(g))
             p.drawRoundedRect(fill, r.height() / 2, r.height() / 2)
         if self._floor > 0:
             x = r.left() + r.width() * self._floor
-            p.setPen(QPen(qcolor(pal["muted"]), 1.5))
+            p.setPen(QPen(qcolor(pal["text"]), 2.0))
             p.drawLine(QPointF(x, r.top() - 3), QPointF(x, r.bottom() + 3))
         p.end()
 
@@ -199,21 +200,22 @@ class Switch(QAbstractButton):
         self.setCheckable(True)
         self.setChecked(checked)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFixedSize(42, 24)
+        self.setFixedSize(44, 24)
 
     def sizeHint(self) -> QSize:  # noqa: N802
-        return QSize(42, 24)
+        return QSize(44, 24)
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         pal = palette(self.theme)
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(qcolor(pal["accent"]) if self.isChecked() else qcolor(pal["surface3"]))
+        p.setPen(QPen(qcolor(pal["border_strong"] if self.isChecked() else pal["border"]), 1.0))
+        p.setBrush(qcolor(pal["accent"]) if self.isChecked() else qcolor(pal["surface2"]))
         p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
         d = r.height() - 6
         x = r.right() - d - 3 if self.isChecked() else r.left() + 3
+        p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(255, 255, 255))
         p.drawEllipse(QRectF(x, r.top() + 3, d, d))
         p.end()
@@ -223,7 +225,7 @@ class Switch(QAbstractButton):
 
 
 class IconButton(QAbstractButton):
-    """Round, flat, vector-drawn icon button: ``pin``, ``send``, ``close``, ``gear``, ``stop``."""
+    """Round, flat, vector-drawn icon button: ``pin``, ``send``, ``echo``, ``close``, ``gear``, ``stop``."""
 
     def __init__(self, kind: str, tip: str = "", size: int = 34, theme: str = "dark", parent: QWidget | None = None):
         super().__init__(parent)
@@ -252,6 +254,7 @@ class IconButton(QAbstractButton):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
         accent = self.kind == "send"
+        is_echo = self.kind == "echo"
         on = self.isChecked()
         p.setPen(Qt.PenStyle.NoPen)
         if accent and self.isEnabled():
@@ -262,27 +265,43 @@ class IconButton(QAbstractButton):
             p.drawEllipse(r)
         elif on:
             c = qcolor(pal["accent"])
-            c.setAlpha(70)
+            c.setAlpha(95)
             p.setBrush(c)
             p.drawEllipse(r)
         elif self._hover and self.isEnabled():
+            p.setBrush(qcolor(pal["surface3"]))
+            p.drawEllipse(r)
+        elif is_echo:
             p.setBrush(qcolor(pal["surface2"]))
             p.drawEllipse(r)
-        col = QColor(255, 255, 255) if accent else (qcolor(pal["accent2"]) if on else qcolor(pal["muted"]))
+        col = (
+            QColor(255, 255, 255)
+            if accent
+            else (qcolor(pal["ok"]) if is_echo else (qcolor(pal["accent2"]) if on else qcolor(pal["text"])))
+        )
         if not self.isEnabled():
             col = qcolor(pal["faint"])
-        pen = QPen(col, 1.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        pen = QPen(col, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
         p.setPen(pen)
         p.setBrush(Qt.BrushStyle.NoBrush)
         c = r.center()
         s = r.width() * 0.20
-        if self.kind == "send":  # arrow pointing up-right-ish: a paper-plane chevron
+        if self.kind == "send":  # arrow pointing right
             path = QPainterPath()
             path.moveTo(c.x() - s * 1.0, c.y())
             path.lineTo(c.x() + s * 1.0, c.y())
             path.moveTo(c.x() + s * 0.1, c.y() - s * 0.95)
             path.lineTo(c.x() + s * 1.0, c.y())
             path.lineTo(c.x() + s * 0.1, c.y() + s * 0.95)
+            p.drawPath(path)
+        elif self.kind == "echo":  # replay / circular echo arrow
+            arc_r = s * 1.05
+            p.drawArc(QRectF(c.x() - arc_r, c.y() - arc_r, arc_r * 2, arc_r * 2), 35 * 16, 275 * 16)
+            path = QPainterPath()
+            tip_x, tip_y = c.x() + arc_r * 0.78, c.y() - arc_r * 0.55
+            path.moveTo(tip_x - s * 0.65, tip_y - s * 0.10)
+            path.lineTo(tip_x, tip_y)
+            path.lineTo(tip_x + s * 0.10, tip_y - s * 0.65)
             p.drawPath(path)
         elif self.kind == "close":
             p.drawLine(QPointF(c.x() - s * 0.8, c.y() - s * 0.8), QPointF(c.x() + s * 0.8, c.y() + s * 0.8))

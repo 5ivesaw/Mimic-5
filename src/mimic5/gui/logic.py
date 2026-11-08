@@ -64,6 +64,7 @@ def describe_said(d: dict) -> Toast:
     cov = float(d.get("coverage", 0.0))
     usable = float(d.get("usable", 0.0))
     missing = [str(m) for m in (d.get("missing") or [])]
+    approximate = [x for x in (d.get("approximated") or []) if isinstance(x, dict)]
     ms = float(d.get("ms", 0.0))
     dur = float(d.get("duration", 0.0))
     if dur <= 0.0:
@@ -75,6 +76,12 @@ def describe_said(d: dict) -> Toast:
         head += " · not played"
     if missing:
         return Toast("partial", head, "skipped: " + ", ".join(missing[:6]) + (" ..." if len(missing) > 6 else ""))
+    if approximate:
+        return Toast(
+            "partial",
+            head,
+            "approximate: " + ", ".join(f"{x.get('requested')} ≈ {x.get('played')}" for x in approximate[:5]),
+        )
     if usable < 0.999 and cov < 0.5:
         return Toast("partial", head, "mostly stand-ins for words it has not heard")
     return Toast("ok", head)
@@ -84,11 +91,20 @@ def describe_preview(n_words: int, missing: list[str], coverage: float = 1.0) ->
     """Live hint while typing: how much of the sentence the bank can say right now."""
     if n_words <= 0:
         return None
+    if not missing and coverage < 0.999:
+        return Toast(
+            "partial",
+            "Playable with approximations",
+            f"{int(round(coverage * 100))}% exact — some recorded sounds differ from requested words",
+        )
     if not missing:
         return Toast("ok", "Ready", f"all {n_words} word{'s' if n_words != 1 else ''} available \u00b7 {int(round(coverage * 100))}% exact")
     have = max(0, n_words - len(missing))
-    return Toast("partial", f"{have} of {n_words} words available",
-                 "will skip: " + ", ".join(missing[:6]) + (" ..." if len(missing) > 6 else ""))
+    return Toast(
+        "partial",
+        f"{have} of {n_words} words available",
+        "will skip: " + ", ".join(missing[:6]) + (" ..." if len(missing) > 6 else ""),
+    )
 
 
 def describe_learned(d: dict) -> str:
@@ -199,6 +215,11 @@ def status_line(stats: dict, asr_ok: bool = True) -> tuple[str, str]:
         return "idle", "Starting to listen ..."
     if not stats.get("learning", True):
         return "paused", "Paused: not learning new clips (you can still speak)"
+    q = int(stats.get("queued_utterances", 0) or 0)
+    rec = bool(stats.get("recognizing", False))
+    if rec or q > 0:
+        active = q + (1 if rec else 0)
+        return "listening", f"Listening and learning · indexing {active} utterance{'s' if active != 1 else ''}"
     return "listening", "Listening and learning"
 
 
@@ -207,8 +228,15 @@ def human_bytes_mb(mb: float) -> str:
 
 
 def bank_summary(stats: dict) -> str:
-    return (f"{stats.get('words', 0)} words · {stats.get('phrases', 0)} phrases · "
-            f"{stats.get('speakers', 0)} voices · {human_bytes_mb(float(stats.get('disk_mb', 0.0)))} of {stats.get('cap_mb', 0)} MB")
+    base = (
+        f"{stats.get('words', 0)} words · {stats.get('phrases', 0)} phrases · "
+        f"{stats.get('speakers', 0)} voices · {human_bytes_mb(float(stats.get('disk_mb', 0.0)))}"
+        + (f" of {stats.get('cap_mb')} MB" if stats.get("cap_mb", 0) else " · unlimited retention")
+    )
+    unavail = int(stats.get("unavailable", 0) or 0)
+    if unavail > 0:
+        base += f" · {unavail} missing-audio row(s) preserved"
+    return base
 
 
 def elide(text: str, n: int) -> str:

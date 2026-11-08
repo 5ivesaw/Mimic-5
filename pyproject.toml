@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mimic5"
-version = "0.1.0"
+version = "0.1.3"
 description = "Mimic-5 — a real-time voice-chat ransom note. Listens to a lobby, slices what people say into word clips, and re-stitches those clips into whatever you type (or say) through a virtual microphone. No TTS model, no GPU, no cloud."
 readme = "README.md"
 license = { text = "MIT" }

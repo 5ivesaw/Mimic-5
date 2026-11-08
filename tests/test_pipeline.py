@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+from conftest import make_cand
 import numpy as np
 import pytest
-from conftest import make_cand
 
 from mimic5.config import Config, PlannerCfg, StorageCfg
 from mimic5.dsp import db
@@ -152,7 +152,10 @@ def test_low_confidence_words_are_dropped():
 
 # ====================================================================== store
 def _store(tmp_path, **kw):
-    cfg = StorageCfg(**kw)
+    # Legacy policies are explicitly opted into for tests of finite cap/pruning.
+    cfg = StorageCfg(format="mulaw12k", slots_per_text=5, cap_mb=200)
+    for key, value in kw.items():
+        setattr(cfg, key, value)
     return ClipStore(tmp_path / "s", cfg)
 
 
@@ -281,7 +284,10 @@ def _bank(tmp_path, spec):
 
 
 def _plan(store, text, mode=None, **cfgkw):
-    cfg = PlannerCfg(seed=1, **cfgkw)
+    # Original planner tests exercise opt-in semantic substitution and loose speaker matching.
+    cfg = PlannerCfg(seed=1, mode="natural", mimic_strict=False, substitute=True, skip_missing=True, phonetic_fallback=False)
+    for key, value in cfgkw.items():
+        setattr(cfg, key, value)
     return Planner(store, cfg, Lexicon()).plan(text, mode)
 
 
@@ -318,7 +324,7 @@ def test_similarity_threshold_blocks_weak_substitutes(tmp_path):
 def test_mimic_mode_targets_one_voice_and_strict_skips(tmp_path):
     spec = [("hello", 1, 1, 0, 120, 0.9), ("hello", 2, 2, 0, 200, 0.95), ("there", 2, 3, 0, 200, 0.95)]
     s = _bank(tmp_path, spec)
-    cfg = PlannerCfg(seed=1, speaker="v1")
+    cfg = PlannerCfg(seed=1, speaker="v1", mimic_strict=False, phonetic_fallback=False)
     p = Planner(s, cfg, Lexicon()).plan("hello there", "mimic")
     assert p.clips[0].clip.speaker == 1 and p.target_speaker == 1
     assert p.clips[1].clip.speaker == 2  # borrowed: v1 never said it
@@ -375,12 +381,15 @@ def test_synth_duration_matches_clips_and_empty_plan_is_silent(tmp_path):
     cfg = Config()
     r = render(Planner(s, cfg.planner).plan("one"), s, cfg.synth, 16000)
     assert abs(r.duration - (0.5 + (cfg.synth.lead_ms + cfg.synth.tail_ms) / 1000)) < 0.03
+    cfg.planner.phonetic_fallback = False  # old strict-empty behavior is still supported
     empty = render(Planner(s, cfg.planner).plan("nothing known"), s, cfg.synth, 16000)
     assert empty.audio.size == 0 and empty.duration == 0.0
     s.close()
 
 
 def test_a_whole_lobby_sentence_sounds_plausible(engine):
+    engine.cfg.planner.mode = "natural"  # this benchmark intentionally allows mixing voices
+    engine.cfg.planner.mimic_strict = False
     r = engine.say("hello i am really human", play=False)
     assert r.plan.usable == 1.0
     a = r.rendered.audio

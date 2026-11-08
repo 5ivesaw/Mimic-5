@@ -165,11 +165,11 @@ def test_config_bad_values_never_brick(tmp_path):
     p = tmp_path / "c.toml"
     p.write_text('[storage]\ncap_mb = "lots"\nnonsense = 1\n[nope]\nx = 1\n')
     c = Config.load(p)
-    assert c.storage.cap_mb == 200
+    assert c.storage.cap_mb == 0
     warns = Config().apply({"storage": {"cap_mb": "lots", "nonsense": 1}, "nope": {"x": 1}})
     assert len(warns) == 3
     p.write_text("this is [not toml")
-    assert Config.load(p).storage.cap_mb == 200
+    assert Config.load(p).storage.cap_mb == 0
 
 
 def test_paths_follow_home_override(tmp_path):

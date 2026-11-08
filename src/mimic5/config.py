@@ -48,6 +48,20 @@ def data_dir() -> Path:
     return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / APP_SLUG
 
 
+def cache_dir() -> Path:
+    ho = _home_override()
+    if ho:
+        d = ho / "cache"
+    elif sys.platform == "win32":
+        d = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / APP_NAME / "Cache"
+    elif sys.platform == "darwin":
+        d = Path.home() / "Library" / "Caches" / APP_NAME
+    else:
+        d = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / APP_SLUG
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 def models_root() -> Path:
     """Where speech / embedding models live. ``MIMIC5_MODELS_DIR`` overrides (CI, portable installs)."""
     v = os.environ.get("MIMIC5_MODELS_DIR")
@@ -102,19 +116,22 @@ class AudioCfg:
     output_sink: str = "auto"  # where Mimic talks; "auto" = the Mimic-5 virtual mic / VB-Cable
     output_rate: int = 48000
     block_ms: int = 20
-    cooldown_ms: int = 120  # half-duplex guard after Mimic stops talking
+    cooldown_ms: int = 320  # half-duplex guard after Mimic stops talking (covers loopback drain)
     create_virtual_devices: bool = True  # Linux: create the virtual mic on start
     keep_virtual_devices: bool = False  # Linux: leave it loaded when Mimic exits
-    monitor_self: bool = False  # Linux: also play Mimic's voice in your headphones
+    monitor_self: bool = True  # also hear generated speech locally; monitor only once to avoid echo
 
 
 @dataclass
 class StorageCfg:
-    cap_mb: int = 200  # hard ceiling for live audio on disk
-    format: str = "mulaw12k"  # pcm16k | mulaw16k | mulaw12k | mulaw8k
-    slots_per_text: int = 5  # max variants kept for each word/phrase
-    retention_days: int = 0  # 0 = keep until evicted by the cap; >0 = expire unpinned clips
+    policy: str = "permanent"  # "permanent" (never auto-delete) | "managed" (enforce limits below)
+    cap_mb: int = 0  # 0 = unlimited; no automatic clip deletion based on disk size
+    format: str = "pcm16k"  # preserve quality; pcm16k | mulaw16k | mulaw12k | mulaw8k
+    slots_per_text: int = 0  # 0 = keep every distinct capture; no variant replacement
+    retention_days: int = 0  # 0 = no time-based deletion
     cache_mb: int = 32  # decoded-clip LRU cache
+    backup_interval_minutes: int = 60  # periodic local snapshots (0 disables automatic backups)
+    backup_keep: int = 3  # keep last 3 snapshots; 0 = keep every snapshot
 
 
 @dataclass
@@ -129,11 +146,11 @@ class AsrCfg:
 class VadCfg:
     margin_db: float = 11.0  # speech must exceed the tracked noise floor by this much
     abs_min_db: float = -55.0  # ...and this absolute level (speech-band dBFS)
-    onset_ms: int = 60
-    hang_ms: int = 420  # silence that ends an utterance
+    onset_ms: int = 55  # fast speech onset detection
+    hang_ms: int = 280  # snappy end-of-utterance detection without chopping final syllables
     preroll_ms: int = 160
-    min_speech_ms: int = 220
-    max_utt_s: float = 14.0
+    min_speech_ms: int = 210
+    max_utt_s: float = 8.0  # split long rants at quiet moments so words enter the bank faster
     min_voiced_ratio: float = 0.10  # reject utterances with no voiced frames (explosions, music hits)
 
 
@@ -149,7 +166,7 @@ class SlicerCfg:
     min_clip_db: float = -52.0
     max_flatness: float = 0.55  # reject noise-like clips (explosions, wind)
     forced_cuts: bool = True  # also keep single words cut out of a locked phrase (lower priority fallback)
-    edge_pad_ms: float = 12.0  # room-tone kept on each side of a clean pause so cuts do not sound gated
+    edge_pad_ms: float = 14.0  # room-tone kept on each side of a clean pause so cuts do not sound gated
 
 
 @dataclass
@@ -157,24 +174,27 @@ class SynthCfg:
     target_dbfs: float = -20.0
     max_gain_db: float = 12.0  # never boost a quiet clip more than this (no noise blow-ups)
     min_gain_db: float = -14.0
-    gap_ms: float = 28.0  # breathing room between clips taken from different places
-    crossfade_ms: float = 8.0
-    fade_ms: float = 4.0
+    gap_ms: float = 14.0  # crisp natural breathing room between clean separate clips
+    crossfade_ms: float = 12.0  # phase-aligned equal-power crossfade for ragged voiced joins
+    fade_ms: float = 4.0  # gentle onset fade (preserves initial consonants)
+    release_ms: float = 14.0  # smooth syllable tail release so cut words never stop abruptly
     natural_gap_max_ms: float = 220.0
     lead_ms: float = 12.0
     tail_ms: float = 40.0
+    polish: bool = True  # DC/rumble removal + subtle presence clarity + soft peak limiter
 
 
 @dataclass
 class PlannerCfg:
-    mode: str = "natural"  # natural | mimic | chaos | low | high | random
+    mode: str = "mimic"  # keep selected speaker; natural | mimic | chaos | low | high | random
     speaker: str = ""  # target for `mimic` mode ("" = whoever spoke last)
-    mimic_strict: bool = False  # mimic mode: skip words the target never said instead of borrowing another voice
+    mimic_strict: bool = True  # never borrow a different speaker when mimicking a voice
     min_similarity: float = 0.62  # below this a substitute word is not used
-    substitute: bool = True
-    skip_missing: bool = True  # silently drop words with no usable clip
+    substitute: bool = False  # never replace words with semantic guesses unless explicitly enabled
+    phonetic_fallback: bool = True  # approximate missing words using closest recorded speech sounds
+    skip_missing: bool = False  # report missing vocabulary rather than silently skipping
     max_span: int = 5
-    candidates_per_span: int = 6
+    candidates_per_span: int = 20  # evaluate diverse variants per span for sentence-level acoustic matching
     recent_window_s: float = 20.0
     seed: int = 0  # 0 = nondeterministic
     low_hz: float = 135.0  # `low` mode prefers clips whose pitch is at/below this
@@ -211,7 +231,7 @@ class UiCfg:
     pill_hotkey: str = "ctrl+alt+space"  # Windows / X11 only; on Wayland bind `mimic5 quick` in your compositor
     pill_x: int = -1  # -1 = bottom-centre of the primary screen
     pill_y: int = -1
-    pill_opacity: float = 0.96
+    pill_opacity: float = 0.98
     start_minimized: bool = False
     tray: bool = True
 
@@ -310,14 +330,20 @@ _HELP = {
     ("audio", "capture_source"): '"auto" = what you hear (monitor of the default output)',
     ("audio", "output_sink"): '"auto" = the Mimic-5 virtual microphone',
     ("audio", "monitor_self"): "also play Mimic's voice in your own headphones (Linux)",
-    ("storage", "cap_mb"): "hard ceiling for audio on disk; oldest/lowest-value unpinned clips are evicted",
+    ("audio", "cooldown_ms"): "half-duplex mute hold after speaking so loopback audio is never re-learned",
+    ("storage", "policy"): '"permanent" (never auto-delete) | "managed" (use cap_mb / retention_days / slots_per_text)',
+    ("storage", "cap_mb"): "0 = unlimited, never evict clips for space; positive limit permits automatic eviction",
     ("storage", "format"): "pcm16k | mulaw16k | mulaw12k | mulaw8k  (mu-law = slightly crunchy, 2-4x smaller)",
-    ("storage", "slots_per_text"): "variants kept per word/phrase (the best ones survive)",
+    ("storage", "slots_per_text"): "0 = retain every unique clip; positive limit permits replacement of older variants",
+    ("storage", "backup_interval_minutes"): "automatic snapshots interval; 0 = disable (manual bank backup still works)",
+    ("storage", "backup_keep"): "number of newest backup archives kept; 0 = never rotate backups",
     ("asr", "model"): "folder name under <data>/models, or an absolute path (see `mimic models`)",
     ("slicer", "min_gap_ms"): "pauses longer than this are clean cut points",
     ("slicer", "dip_ratio"): "energy dip (vs. neighbours) below which a zero-gap seam is still cleanly cuttable",
     ("slicer", "max_chain"): "most words that may be glued together by coarticulation",
     ("planner", "mode"): "natural | mimic | chaos | low | high | random",
+    ("planner", "phonetic_fallback"): "true = approximate missing words from closest recorded speech sounds; false = exact only",
+    ("planner", "candidates_per_span"): "variants evaluated per word span for pitch/timbre/loudness matching",
     ("control", "port"): "UDP port on 127.0.0.1 for `mimic say`, the pill, and game mods",
 }
 

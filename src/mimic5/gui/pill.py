@@ -1,6 +1,7 @@
 """The quick-type pill: a small, round, always-on-top text box that speaks what you type.
 
-* Enter speaks, Esc clears then hides, Up/Down browse what you said before, Tab cycles the voice mode.
+* Enter speaks, Ctrl+E (or the Echo button) immediately replays the last heard clip, Esc clears then hides,
+  Up/Down browse what you said before, Tab cycles the voice mode.
 * The pin keeps it on screen after you send (otherwise it hides so your game gets the keyboard back).
 * While you type, a live hint says how many of your words the clip bank can actually say.
 * Drag it anywhere; it remembers where you left it.
@@ -41,7 +42,7 @@ from mimic5.gui.logic import (
 from mimic5.gui.theme import palette
 from mimic5.gui.widgets import IconButton, Orb
 
-PILL_W = 540
+PILL_W = 580
 PILL_H = 56
 
 
@@ -105,7 +106,7 @@ class Pill(QWidget):
         shadow = QGraphicsDropShadowEffect(self.body)
         shadow.setBlurRadius(34)
         shadow.setOffset(0, 8)
-        shadow.setColor(QColor(0, 0, 0, 160))
+        shadow.setColor(QColor(0, 0, 0, 180))
         self.body.setGraphicsEffect(shadow)
         row = QHBoxLayout(self.body)
         row.setContentsMargins(8, 0, 10, 0)
@@ -116,7 +117,7 @@ class Pill(QWidget):
 
         self.edit = PillEdit()
         self.edit.setObjectName("pillEdit")
-        self.edit.setPlaceholderText("type to speak…")
+        self.edit.setPlaceholderText("type to speak… (or Ctrl+E to echo last clip)")
         self.edit.setMaxLength(max(1, cfg.control.max_chars))
         self.edit.setClearButtonEnabled(False)
         row.addWidget(self.edit, 1)
@@ -139,6 +140,9 @@ class Pill(QWidget):
             self._actions[key] = act
         self.mode_btn.setMenu(self.menu)
         row.addWidget(self.mode_btn)
+
+        self.echo_btn = IconButton("echo", "Echo last heard voice clip immediately without waiting for transcription (Ctrl+E)", 34, theme)
+        row.addWidget(self.echo_btn)
 
         self.pin_btn = IconButton("pin", "Pin: keep this open after sending", 34, theme)
         self.pin_btn.setChecked(bool(cfg.ui.pill_pinned))
@@ -172,7 +176,7 @@ class Pill(QWidget):
         self._hide_timer.timeout.connect(self._hide_after_send)
         self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
-        self._preview_timer.setInterval(140)
+        self._preview_timer.setInterval(120)
         self._preview_timer.timeout.connect(self._preview)
 
         self.edit.returnPressed.connect(self.submit)
@@ -181,9 +185,11 @@ class Pill(QWidget):
         self.edit.down.connect(self._history_newer)
         self.edit.tab.connect(self._cycle_mode)
         self.edit.escape.connect(self._escape)
+        self.echo_btn.clicked.connect(self.echo_last)
         self.send_btn.clicked.connect(self.submit)
         self.pin_btn.toggled.connect(self._on_pin)
         QShortcut(QKeySequence("Ctrl+M"), self, activated=self._cycle_mode)
+        QShortcut(QKeySequence("Ctrl+E"), self, activated=self.echo_last)
 
         self.bridge.event.connect(self.on_event)
         self.set_mode_label(cfg.planner.mode)
@@ -193,8 +199,10 @@ class Pill(QWidget):
     # ------------------------------------------------------------------ theme
     def apply_theme(self, theme: str) -> None:
         self.theme = theme
+        self.echo_btn.theme = theme
         self.pin_btn.theme = theme
         self.send_btn.theme = theme
+        self.echo_btn.update()
         self.pin_btn.update()
         self.send_btn.update()
         try:
@@ -350,7 +358,7 @@ class Pill(QWidget):
         self._pick_mode(next_mode(self.cfg.planner.mode))
         self._preview()
 
-    # ------------------------------------------------------------------ speaking
+    # ------------------------------------------------------------------ speaking & echo
     def submit(self) -> None:
         text = self.edit.text().strip()
         if not text:
@@ -360,6 +368,12 @@ class Pill(QWidget):
         self._preview_timer.stop()
         self.bridge.say_async(text)
         self.edit.clear()
+
+    def echo_last(self) -> None:
+        """Immediately replay the last heard voice clip (`latest_clip.wav`)."""
+        self._awaiting = True
+        self._preview_timer.stop()
+        self.bridge.echo_async()
 
     def _hide_after_send(self) -> None:
         if not self.pinned and not self.edit.text():
@@ -428,8 +442,13 @@ class Pill(QWidget):
             self.set_mode_label(str(d.get("mode", "")))
             if self.isVisible():
                 self._preview()
+        elif kind == "latest_clip":
+            secs = float(d.get("seconds", 0.0))
+            self.echo_btn.setToolTip(f"Echo last heard voice clip ({secs:.1f}s ready, Ctrl+E)")
         elif kind == "learned":
             self.orb.flash()
+            if self.isVisible() and self.edit.text().strip():
+                self._preview_timer.start()
         elif kind == "said":
             if self._awaiting or self.isVisible():
                 t = describe_said(d)

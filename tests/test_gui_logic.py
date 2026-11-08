@@ -35,6 +35,10 @@ def test_describe_said_variants():
     assert ok.kind == "ok" and "100%" in ok.title and "1.8" in ok.title
     part = logic.describe_said(dict(coverage=0.6, usable=0.8, missing=["zebra"], ms=9, duration=1.0, played=True))
     assert part.kind == "partial" and "zebra" in part.detail
+    approx = logic.describe_said(
+        dict(coverage=0.5, usable=1.0, missing=[], approximated=[{"requested": "hella", "played": "hello"}], ms=8, duration=1.0)
+    )
+    assert approx.kind == "partial" and "hella ≈ hello" in approx.detail
     empty = logic.describe_said(dict(coverage=0.0, usable=0.0, missing=["a", "b"], ms=1, duration=0.0))
     assert empty.kind == "empty" and "a" in empty.detail
     bank_empty = logic.describe_said(dict(coverage=0, usable=0, missing=[], ms=1, duration=0))
@@ -47,6 +51,7 @@ def test_describe_said_variants():
 def test_describe_preview():
     assert logic.describe_preview(0, []) is None
     assert logic.describe_preview(4, []).kind == "ok"
+    assert logic.describe_preview(4, [], coverage=0.5).kind == "partial"
     t = logic.describe_preview(4, ["x"])
     assert t.kind == "partial" and t.title.startswith("3 of 4")
 
@@ -95,6 +100,7 @@ def test_bad_hotkeys_are_rejected(bad):
 def test_status_line_priorities():
     base = dict(running=True, listening=True, learning=True, speaking=False)
     assert logic.status_line(base)[0] == "listening"
+    assert "indexing" in logic.status_line({**base, "recognizing": True})[1]
     assert logic.status_line({**base, "speaking": True})[0] == "speaking"
     assert logic.status_line({**base, "learning": False})[0] == "paused"
     assert logic.status_line(base, asr_ok=False)[0] == "deaf"
@@ -106,13 +112,31 @@ def test_small_helpers():
     assert logic.elide("x" * 50, 10).endswith("…") and len(logic.elide("x" * 50, 10)) == 10
     assert logic.pretty_hotkey("ctrl+alt+space") == "Ctrl+Alt+Space"
     assert "words" in logic.bank_summary(dict(words=3, phrases=1, speakers=2, disk_mb=1.234, cap_mb=200))
+    assert "preserved" in logic.bank_summary(dict(words=3, phrases=1, speakers=2, disk_mb=1.2, cap_mb=0, unavailable=2))
     assert logic.human_bytes_mb(1.26) == "1.3 MB" and logic.human_bytes_mb(150.4) == "150 MB"
 
 
-def test_stylesheets_are_fully_substituted():
+def _contrast(hex1: str, hex2: str) -> float:
+    def lum(h: str) -> float:
+        h = h.lstrip("#")
+        rgb = [int(h[i : i + 2], 16) / 255.0 for i in (0, 2, 4)]
+        c = [v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4 for v in rgb]
+        return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+
+    l1, l2 = lum(hex1), lum(hex2)
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def test_stylesheets_and_high_contrast_palettes():
     for name in ("dark", "light"):
         css = theme.stylesheet(name)
         assert "$" not in css and "QPushButton#primary" in css and "QFrame#pillBody" in css
+        assert "QWidget#pageHolder" in css and "QPushButton#echo" in css
+        pal = theme.palette(name)
+        for bg_key in ("bg", "bg2", "surface", "surface2"):
+            assert _contrast(pal["text"], pal[bg_key]) >= 7.0
+            assert _contrast(pal["muted"], pal[bg_key]) >= 4.5
     assert theme.palette("nope") is theme.DARK
     assert len(theme.VOICE_COLOURS) == 4
 

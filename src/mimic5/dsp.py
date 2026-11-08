@@ -26,6 +26,22 @@ def rms(x: np.ndarray) -> float:
     return float(np.sqrt(np.mean(np.square(x, dtype=np.float64)) + EPS))
 
 
+def active_rms(x: np.ndarray, sr: int = SR) -> float:
+    """RMS of the active voiced/speech portion of a clip, ignoring quiet padding."""
+    if x.size == 0:
+        return 0.0
+    e = envelope(x, sr, 10.0, 5.0, 1).rms
+    if e.size == 0:
+        return rms(x)
+    pk = float(e.max())
+    if pk <= 1e-7:
+        return rms(x)
+    sel = e >= 0.18 * pk
+    if not np.any(sel):
+        return rms(x)
+    return float(np.sqrt(np.mean(np.square(e[sel], dtype=np.float64)) + EPS))
+
+
 def frame_signal(x: np.ndarray, frame_len: int, hop: int) -> np.ndarray:
     x = np.ascontiguousarray(x)
     if x.size < frame_len:
@@ -158,8 +174,13 @@ def pitch_track(
     conf = np.clip(1.0 - y1, 0.0, 1.0)
     energetic = (e0 / W) > 1e-8
     voiced = any_below & energetic & (f0 >= fmin) & (f0 <= fmax)
-    return PitchTrack(np.where(voiced, f0, 0.0).astype(np.float32), np.where(voiced, conf, 0.0).astype(np.float32),
-                      hop, offset, sr)
+    return PitchTrack(
+        np.where(voiced, f0, 0.0).astype(np.float32),
+        np.where(voiced, conf, 0.0).astype(np.float32),
+        hop,
+        offset,
+        sr,
+    )
 
 
 # --------------------------------------------------------------------------- spectra
@@ -236,7 +257,7 @@ def mfcc(x: np.ndarray, sr: int = SR, n_mfcc: int = 13, n_mels: int = 26) -> tup
     return mel @ _dct_matrix(n_mels, n_mfcc).T, erms
 
 
-# --------------------------------------------------------------------------- shaping
+# --------------------------------------------------------------------------- shaping & phoneme-aware joining
 
 
 def raised_cosine(n: int) -> np.ndarray:
@@ -256,6 +277,83 @@ def fade(x: np.ndarray, n_in: int, n_out: int) -> np.ndarray:
     return y
 
 
+def is_consonant_edge(x: np.ndarray, sr: int, side: str = "left") -> bool:
+    """Detect whether the first/last 22 ms of ``x`` is an unvoiced consonant (plosive/fricative/sibilant).
+
+    Used by the synthesiser so short consonant bursts (t, k, p, s, sh, f) are never smeared by long crossfades.
+    """
+    n = min(x.size, max(32, int(0.022 * sr)))
+    if n < 32:
+        return False
+    seg = x[:n] if side == "left" else x[x.size - n :]
+    s = np.signbit(seg)
+    zcr = float(np.mean(s[1:] != s[:-1]))
+    # High zero-crossing rate (>0.22 at 48 kHz or >0.30 at 16 kHz) indicates fricative/plosive burst
+    thr = 0.20 if sr >= 32000 else 0.28
+    return zcr >= thr
+
+
+def extract_subword_slice(x: np.ndarray, sr: int, sub_range: tuple[float, float]) -> np.ndarray:
+    """Slice a subword span ``(start_frac, end_frac)`` out of ``x``, snapping internal cuts to energy dips."""
+    a_f, b_f = sub_range
+    if x.size < sr // 10:
+        return x.copy()
+    env = envelope(x, sr, 8.0, 4.0, 2)
+    s0 = int(np.clip(a_f * x.size, 0, x.size - 1))
+    s1 = int(np.clip(b_f * x.size, s0 + 1, x.size))
+    # If cutting inside the word, nudge the internal boundary to the nearest local energy minimum within +-25 ms
+    rad_s = 0.025
+    if a_f > 0.02 and env.rms.size > 4:
+        t_a = s0 / sr
+        i0, i1 = env.index(max(0.0, t_a - rad_s)), env.index(min(x.size / sr, t_a + rad_s))
+        if i1 >= i0:
+            m = i0 + int(np.argmin(env.rms[i0 : i1 + 1]))
+            s0 = int(np.clip(env.time(m) * sr, 0, s1 - 16))
+    if b_f < 0.98 and env.rms.size > 4:
+        t_b = s1 / sr
+        i0, i1 = env.index(max(0.0, t_b - rad_s)), env.index(min(x.size / sr, t_b + rad_s))
+        if i1 >= i0:
+            m = i0 + int(np.argmin(env.rms[i0 : i1 + 1]))
+            s1 = int(np.clip(env.time(m) * sr, s0 + 16, x.size))
+    s0 = nearest_zero_crossing(x, s0, int(0.003 * sr))
+    s1 = nearest_zero_crossing(x, s1, int(0.003 * sr))
+    return x[s0:s1].copy() if s1 > s0 else x.copy()
+
+
+def smooth_word_edges(
+    x: np.ndarray,
+    sr: int,
+    fade_in_ms: float = 4.0,
+    release_ms: float = 14.0,
+    left_clean: float = 1.0,
+    right_clean: float = 1.0,
+) -> np.ndarray:
+    """Shape a word clip so its start and end never click or stop with an abrupt digital step.
+
+    Preserves crisp initial consonants (short fade-in when ``is_consonant_edge`` is True) while applying a
+    smooth raised-cosine/exponential tail release so cut vowel endings decay naturally.
+    """
+    if x.size < 16:
+        return x.copy()
+    y = x.astype(np.float32, copy=True)
+    y = y - float(np.mean(y))
+    left_cons = is_consonant_edge(y, sr, "left")
+    right_cons = is_consonant_edge(y, sr, "right")
+    in_ms = min(fade_in_ms, 2.5) if left_cons else (fade_in_ms * (1.3 if left_clean < 0.5 else 1.0))
+    out_ms = min(release_ms, 6.0) if right_cons else (release_ms * (1.35 if right_clean < 0.5 else 1.0))
+    n_in = min(int(sr * in_ms / 1000.0), y.size // 4)
+    n_out = min(int(sr * out_ms / 1000.0), y.size // 3)
+    if n_in > 0:
+        y[:n_in] *= raised_cosine(n_in)
+    if n_out > 0:
+        t = np.linspace(0.0, 1.0, n_out, dtype=np.float32)
+        rc = 0.5 + 0.5 * np.cos(np.pi * t)
+        exp_tail = np.exp(-2.0 * (t**1.6))
+        curve = (0.70 * rc + 0.30 * exp_tail) * (raised_cosine(n_out)[::-1] ** 0.35)
+        y[y.size - n_out :] *= curve.astype(np.float32)
+    return y
+
+
 def crossfade_concat(a: np.ndarray, b: np.ndarray, n: int) -> np.ndarray:
     """Equal-power crossfade of length n (clamped); the result is shorter by n samples."""
     n = int(min(n, a.size // 2, b.size // 2))
@@ -264,6 +362,126 @@ def crossfade_concat(a: np.ndarray, b: np.ndarray, n: int) -> np.ndarray:
     t = np.linspace(0.0, np.pi / 2, n, dtype=np.float32)
     mid = a[a.size - n :] * np.cos(t) + b[:n] * np.sin(t)
     return np.concatenate([a[: a.size - n], mid, b[n:]])
+
+
+def phase_aligned_crossfade(a: np.ndarray, b: np.ndarray, n: int, max_shift: int = 0) -> np.ndarray:
+    """Phase-locked single equal-power crossfade between ``a`` and ``b``.
+
+    Searches up to ``max_shift`` samples (about one pitch period) for the offset where
+    ``a``'s tail and ``b``'s head have maximum positive waveform correlation, preventing
+    phase cancellation or hollow dips without pre-fading both sides twice.
+    """
+    n = int(min(n, a.size // 3, b.size // 3))
+    if n <= 0:
+        return np.concatenate([a, b])
+    best_shift = 0
+    max_s = int(min(max_shift, a.size // 4, b.size // 4))
+    if max_s > 4 and n >= 16:
+        tail = a[a.size - n :].astype(np.float64)
+        tnorm = float(np.linalg.norm(tail)) + 1e-12
+        best_corr = -2.0
+        step = max(1, max_s // 24)
+        for s in range(0, max_s + 1, step):
+            if s + n > b.size:
+                break
+            head = b[s : s + n].astype(np.float64)
+            corr = float(np.dot(tail, head)) / (tnorm * (float(np.linalg.norm(head)) + 1e-12))
+            if corr > best_corr:
+                best_corr = corr
+                best_shift = s
+    b_shifted = b[best_shift:] if best_shift > 0 else b
+    return crossfade_concat(a, b_shifted, n)
+
+
+def polish_speech(x: np.ndarray, sr: int = 48000, presence: bool = True) -> np.ndarray:
+    """Remove sub-75 Hz splice thumps/DC, add gentle consonant clarity without muffling, and soft-limit peaks."""
+    if x.size < 64:
+        return x.astype(np.float32)
+    y = x.astype(np.float64)
+    hp_win = max(3, int(sr / 75.0) | 1)
+    if y.size > hp_win:
+        cs = np.concatenate([[0.0], np.cumsum(y)])
+        pad = hp_win // 2
+        idx_hi = np.clip(np.arange(y.size) + pad + 1, 0, y.size)
+        idx_lo = np.clip(np.arange(y.size) - pad, 0, y.size)
+        low = (cs[idx_hi] - cs[idx_lo]) / np.maximum(1, idx_hi - idx_lo)
+        y = y - low
+    if presence and y.size >= 128:
+        lp_win = max(3, int(sr / 2400.0) | 1)
+        cs = np.concatenate([[0.0], np.cumsum(y)])
+        pad = lp_win // 2
+        idx_hi = np.clip(np.arange(y.size) + pad + 1, 0, y.size)
+        idx_lo = np.clip(np.arange(y.size) - pad, 0, y.size)
+        mid_low = (cs[idx_hi] - cs[idx_lo]) / np.maximum(1, idx_hi - idx_lo)
+        high_detail = y - mid_low
+        y = y + 0.12 * high_detail
+    pk = float(np.max(np.abs(y)))
+    if pk > 0.95:
+        y = np.tanh(y / max(pk, 1e-6) * 1.12) * (0.95 / np.tanh(1.12))
+    return y.astype(np.float32)
+
+
+def clean_voice_clip(
+    x: np.ndarray,
+    sr: int = SR,
+    floor_db: float = -65.0,
+    target_dbfs: float = -19.0,
+) -> np.ndarray:
+    """Trim leading/trailing silence and compact long internal silent gaps while preserving consonant edges."""
+    x = np.asarray(x, dtype=np.float32)
+    if x.size < sr // 10:
+        return x.copy()
+    env = envelope(x, sr, win_ms=10.0, hop_ms=5.0, smooth=2)
+    if env.rms.size == 0:
+        return x.copy()
+    est_floor = max(float(np.percentile(env.rms, 8)), 10.0 ** (floor_db / 20.0), 1e-6)
+    peak_rms = float(np.percentile(env.rms, 92))
+    if peak_rms <= est_floor * 1.3:
+        return x.copy()
+    thr = max(est_floor * 1.9, est_floor + 0.08 * (peak_rms - est_floor))
+    active = env.rms >= thr
+    if not np.any(active):
+        return x.copy()
+
+    # Dilate active frames by ~45 ms on each side so initial consonants and final syllables are preserved
+    pad_frames = max(1, int(45.0 / 5.0))
+    kernel = np.ones(2 * pad_frames + 1, dtype=int)
+    mask = np.convolve(active.astype(int), kernel, mode="same") > 0
+
+    hop = env.hop
+    spans: list[tuple[int, int]] = []
+    i = 0
+    n_f = mask.size
+    while i < n_f:
+        if not mask[i]:
+            i += 1
+            continue
+        j = i
+        while j < n_f and mask[j]:
+            j += 1
+        s_samp = nearest_zero_crossing(x, max(0, i * hop), int(0.002 * sr))
+        e_samp = nearest_zero_crossing(x, min(x.size, j * hop + env.win), int(0.002 * sr))
+        if e_samp > s_samp:
+            # Keep natural short breaths (<220 ms) intact; only compact long dead pauses (>220 ms)
+            if spans and (s_samp - spans[-1][1]) < int(0.220 * sr):
+                spans[-1] = (spans[-1][0], e_samp)
+            else:
+                spans.append((s_samp, e_samp))
+        i = j
+
+    if not spans:
+        return x.copy()
+
+    fade_n = int(0.005 * sr)
+    breath = np.zeros(int(0.045 * sr), np.float32)
+    chunks: list[np.ndarray] = []
+    for idx, (s, e) in enumerate(spans):
+        seg = fade(x[s:e], fade_n, fade_n)
+        if idx > 0:
+            chunks.append(breath)
+        chunks.append(seg)
+    out = np.concatenate(chunks) if len(chunks) > 1 else chunks[0]
+    return fade(out.astype(np.float32), int(0.004 * sr), int(0.010 * sr))
 
 
 def nearest_zero_crossing(x: np.ndarray, i: int, radius: int) -> int:

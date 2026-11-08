@@ -33,6 +33,11 @@ def lobby():
 @pytest.fixture
 def cfg():
     c = Config()
+    # Existing synthetic shared-lobby fixtures require loose/mixed-voice planning.
+    c.planner.mode = "natural"
+    c.planner.mimic_strict = False
+    c.planner.substitute = True
+    c.planner.skip_missing = True
     c.planner.seed = 1
     return c
 

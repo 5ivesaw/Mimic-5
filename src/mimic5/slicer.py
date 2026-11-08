@@ -36,6 +36,7 @@ from mimic5.dsp import (
     PitchTrack,
     db,
     envelope,
+    fade,
     nearest_zero_crossing,
     pitch_track,
     rms,
@@ -241,11 +242,20 @@ def slice_utterance(
         text = " ".join(w.word for w in words[first : last + 1])
         if any(not words[k].word for k in range(first, last + 1)):
             return
-        s_i = nearest_zero_crossing(x, int(t0 * SR), int(0.002 * SR))
-        e_i = nearest_zero_crossing(x, int(t1 * SR), int(0.002 * SR))
+        # For forced cuts out of a bleeding phrase, keep a 10 ms acoustic handle on each side
+        # so the vowel/consonant transition can be smoothly crossfaded instead of sounding chopped.
+        handle = 0.010 if forced else 0.0
+        t0_adj = max(0.0, t0 - handle)
+        t1_adj = min(x.size / SR, t1 + handle)
+        s_i = nearest_zero_crossing(x, int(t0_adj * SR), int(0.004 * SR))
+        e_i = nearest_zero_crossing(x, int(t1_adj * SR), int(0.004 * SR))
         if e_i <= s_i:
             return
         clip = x[s_i:e_i].copy()
+        # Apply a subtle 3.5 ms raised-cosine anti-click micro-taper at storage time
+        micro_in = int(0.0035 * SR) if c0 >= 0.5 else int(0.007 * SR)
+        micro_out = int(0.0045 * SR) if c1 >= 0.5 else int(0.009 * SR)
+        clip = fade(clip, micro_in, micro_out)
         dur_ms = 1000.0 * clip.size / SR
         n_words = last - first + 1
         if dur_ms < cfg.min_clip_ms or dur_ms > cfg.max_clip_ms * max(1, n_words):

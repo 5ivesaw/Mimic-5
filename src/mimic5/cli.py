@@ -3,6 +3,7 @@
     mimic5                       open the app (GUI + quick-type pill)
     mimic5 daemon                run headless: listen, learn, and wait for commands
     mimic5 say "hello human"     speak through the running daemon / GUI
+    mimic5 echo                  immediately replay the last heard voice segment (latest_clip.wav)
     mimic5 quick                 toggle the quick-type pill (bind this to a key on Wayland)
     mimic5 render "hi" -o a.wav  stitch offline from the clip bank into a WAV file
     mimic5 doctor                check that audio, models and the GUI toolkit are ready
@@ -12,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 import platform
 import re
 import signal
@@ -20,7 +22,6 @@ import subprocess
 import sys
 import threading
 import time
-from pathlib import Path
 
 from mimic5 import APP_NAME, REPO_URL, __version__
 from mimic5.config import Config, config_dir, data_dir, default_config_path, models_root
@@ -104,8 +105,10 @@ def cmd_daemon(args: argparse.Namespace) -> int:
         return 1
     if not args.quiet:
         def show(kind: str, d: dict) -> None:
-            if kind == "learned" and d.get("added"):
-                print(f"  learned  {d['text']!r}  (+{d['added']} clips, {d['speaker_label']})")
+            if kind == "latest_clip":
+                print(f"  heard    latest_clip.wav ready ({d.get('seconds', 0):.2f} s, {d.get('echo_ready_ms', 0):.1f} ms)")
+            elif kind == "learned" and d.get("added"):
+                print(f"  learned  {d['text']!r}  (+{d['added']} clips, {d['speaker_label']}, asr {d.get('asr_ms', 0):.0f} ms)")
             elif kind == "said":
                 print(f"  said     {d['text']!r}  {d['ms']} ms, {int(d['coverage'] * 100)}% exact  <- {d['plan']}")
             elif kind == "error":
@@ -120,7 +123,7 @@ def cmd_daemon(args: argparse.Namespace) -> int:
     hint = eng.backend.virtual_mic_hint()
     if hint:
         print("  " + hint)
-    print("  try:  mimic5 say \"hello i am really human\"      (Ctrl+C to quit)")
+    print("  try:  mimic5 say \"hello i am really human\"  or  mimic5 echo   (Ctrl+C to quit)")
     stop = threading.Event()
     for sig in (signal.SIGINT, getattr(signal, "SIGTERM", signal.SIGINT)):
         try:
@@ -157,8 +160,25 @@ def cmd_say(args: argparse.Namespace) -> int:
         return 1
     print(f"{rep['ms']} ms, {rep['duration']} s of audio, {int(rep['coverage'] * 100)}% of words exact")
     print(rep["plan"])
+    if rep.get("approximated"):
+        approx = ", ".join(f"{a['requested']}->{a['played']}" for a in rep["approximated"] if isinstance(a, dict))
+        if approx:
+            print(f"approximated: {approx}")
     if rep.get("missing"):
         print("missing: " + ", ".join(rep["missing"]) + "   (the lobby has not said these yet)")
+    return 0
+
+
+def cmd_echo(args: argparse.Namespace) -> int:
+    cfg = _load_cfg(args)
+    rep = _ask(cfg, {"cmd": "echo"})
+    if rep is None:
+        _need_daemon(cfg)
+        return 1
+    if not rep.get("ok"):
+        print(f"error: {rep.get('error')}", file=sys.stderr)
+        return 1
+    print(f"echoed {rep.get('duration', 0):.2f} s ({rep.get('ms', 0)} ms) <- {rep.get('path', 'latest_clip.wav')}")
     return 0
 
 
@@ -176,6 +196,8 @@ def cmd_render(args: argparse.Namespace) -> int:
         out = write_wav(args.output, res.rendered.audio, res.rendered.rate)
         print(f"wrote {out}  ({res.duration:.2f} s, {res.total_ms:.0f} ms)")
         print(res.plan.describe(eng.speaker_names()))
+        if res.plan.approximated:
+            print("approximated: " + ", ".join(f"{w}->{u}" for w, u in res.plan.approximated))
         if res.plan.missing:
             print("missing: " + ", ".join(res.plan.missing))
         return 0
@@ -211,11 +233,22 @@ def cmd_stats(args: argparse.Namespace) -> int:
         print(json.dumps(s, indent=2))
         return 0
     print(f"{APP_NAME} {'(running)' if live else '(not running - bank on disk)'}")
-    keys = ["profile", "mode", "clips", "words", "phrases", "speakers", "seconds", "live_mb", "disk_mb", "cap_mb", "pinned", "starter",
-            "format", "asr", "backend", "heard", "learned", "said", "last_say_ms", "level_db", "last_error"]
+    keys = [
+        "profile", "mode", "policy", "clips", "unavailable", "words", "phrases", "speakers",
+        "seconds", "live_mb", "disk_mb", "cap_mb", "pinned", "starter", "format", "asr",
+        "backend", "heard", "learned", "said", "echoed", "queued_utterances", "recognizing",
+        "last_recognition_ms", "latest_clip_s", "last_say_ms", "level_db", "last_error",
+    ]
     for k in keys:
         if k in s:
-            print(f"  {k:<12} {s[k]}")
+            print(f"  {k:<20} {s[k]}")
+    if isinstance(s.get("latency"), dict):
+        lat = s["latency"]
+        print(
+            f"  {'latency (ms)':<20} echo={lat.get('echo_ready_ms', 0)}  "
+            f"asr={lat.get('asr_ms', 0)}  slice={lat.get('align_slice_ms', 0)}  "
+            f"db={lat.get('db_commit_ms', 0)}  ui={lat.get('ui_refresh_ms', 0)}"
+        )
     return 0
 
 
@@ -244,11 +277,21 @@ def cmd_bank(args: argparse.Namespace) -> int:
             print(_table([[r.id, r.text, names.get(r.speaker, r.speaker), f"{r.f0:.0f}" if r.f0 else "-", f"{r.quality:.2f}",
                            f"{r.seconds * 1000:.0f} ms", r.uses, "pin" if r.pinned else ("starter" if r.priority == 0 else ("cut" if r.forced else ""))]
                           for r in rows], ["id", "text", "voice", "Hz", "quality", "length", "uses", "flag"]))
-            print(f"\n{len(rows)} shown of {st.stats()['clips']} clips")
+            print(f"\n{len(rows)} shown of {st.stats()['clips']} clips (unavailable: {len(st.unavailable_clips)})")
         elif args.action == "voices":
             counts = st.clip_counts_by_speaker()
             print(_table([[s.id, s.label, f"{s.f0:.0f}" if s.f0 else "-", counts.get(s.id, 0), "pinned" if s.pinned else ""]
                           for s in st.speakers()], ["id", "name", "Hz", "clips", ""]))
+        elif args.action == "sessions":
+            sess = st.sessions(args.limit)
+            print(_table([[s["utt_id"], s["speaker_label"], s["clips"], s["text"][:50], "pinned" if s["pinned"] else ""]
+                          for s in sess], ["session", "voice", "clips", "utterance preview", "flag"]))
+        elif args.action == "delete-session":
+            if not args.target:
+                print("usage: mimic5 bank delete-session <utt_id>", file=sys.stderr)
+                return 2
+            n = st.delete_session(int(args.target), keep_pinned=True)
+            print(f"deleted {n} clips from session {args.target}")
         elif args.action in ("pin", "unpin", "forget", "rename"):
             sp = st.book.find(args.target)
             if not sp:
@@ -277,6 +320,38 @@ def cmd_bank(args: argparse.Namespace) -> int:
                 st.export_wav(r, out / f"{r.id:06d}-{re.sub(r'[^a-z0-9]+', '_', r.text)[:40]}.wav")
                 n += 1
             print(f"exported {n} clips to {out}/")
+        elif args.action == "migrate":
+            if _ask(cfg, "ping", timeout=0.4) is not None:
+                print("Close the GUI and tray daemon before migrating.", file=sys.stderr)
+                return 1
+            print(json.dumps(st.migrate_library(), indent=2))
+        elif args.action == "repair":
+            extra = [args.target] if args.target else None
+            print(json.dumps(st.repair_missing_audio(extra), indent=2))
+        elif args.action == "preview-cleanup":
+            print(json.dumps(st.preview_cleanup(), indent=2))
+        elif args.action == "backup":
+            if _ask(cfg, "ping", timeout=0.3) is not None:
+                print("Please close the running Mimic-5 GUI/daemon before using the offline backup command.", file=sys.stderr)
+                return 1
+            archive = st.backup(args.target, keep=cfg.storage.backup_keep)
+            print(f"backed up complete voice bank to: {archive}")
+        elif args.action == "verify-backup":
+            if not args.target:
+                print("usage: mimic5 bank verify-backup <archive.tar.gz>", file=sys.stderr)
+                return 2
+            info = st.verify_backup(args.target)
+            print(json.dumps(info, indent=2))
+            return 0 if info.get("ok") else 1
+        elif args.action == "restore":
+            if not args.target:
+                print("usage: mimic5 bank restore <archive.tar.gz>", file=sys.stderr)
+                return 2
+            if _ask(cfg, "ping", timeout=0.3) is not None:
+                print("Please close the running Mimic-5 GUI/daemon before restoring a backup.", file=sys.stderr)
+                return 1
+            info = st.restore_backup(args.target)
+            print(json.dumps(info, indent=2))
         elif args.action == "vacuum":
             st.enforce_cap()
             print(json.dumps(st.stats()))
@@ -617,6 +692,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--mode", choices=MODES)
     s.add_argument("--speaker", help="voice name or id (for --mode mimic)")
 
+    add("echo", cmd_echo, "immediately replay the last heard voice clip (latest_clip.wav, no ASR wait)")
+    add("repeat", cmd_echo, "alias for `mimic5 echo`: replay the last heard voice clip immediately")
+
     s = add("render", cmd_render, "stitch a sentence offline into a WAV file (no daemon needed)")
     s.add_argument("text", nargs="+")
     s.add_argument("-o", "--output", default="mimic5.wav")
@@ -639,8 +717,12 @@ def build_parser() -> argparse.ArgumentParser:
     add("quit", _simple("quit"), "close the running Mimic-5 app")
 
     s = add("bank", cmd_bank, "inspect and manage the clip bank")
-    s.add_argument("action", choices=["list", "voices", "pin", "unpin", "rename", "forget", "clear", "export", "vacuum"])
-    s.add_argument("target", nargs="?", help="voice name/id for pin/unpin/rename/forget; folder for export")
+    s.add_argument("action", choices=[
+        "list", "voices", "sessions", "delete-session", "pin", "unpin", "rename", "forget",
+        "clear", "export", "backup", "verify-backup", "restore", "migrate", "repair",
+        "preview-cleanup", "vacuum",
+    ])
+    s.add_argument("target", nargs="?", help="voice name/id, session id, or folder/archive path")
     s.add_argument("value", nargs="*", help="new name for rename")
     s.add_argument("-q", "--query", help="filter clips by text")
     s.add_argument("--limit", type=int, default=40)
@@ -693,7 +775,6 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if not getattr(args, "command", None):
-        # no command: open the app if it can open, otherwise show help
         if len(sys.argv) <= 1 or argv == []:
             ns = argparse.Namespace(config=None, profile=None, port=None, pill=False, no_listen=False)
             try:

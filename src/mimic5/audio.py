@@ -16,13 +16,13 @@ float32 at ``audio.output_rate``.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import queue
 import re
 import shutil
 import subprocess
 import sys
 import threading
-from dataclasses import dataclass
 
 import numpy as np
 
@@ -91,6 +91,15 @@ class Backend:
 
     def checks(self) -> list[Check]:
         return []
+
+    def verify_routing(self) -> dict:
+        return {
+            "backend": self.name,
+            "virtual_mic": self.cfg.create_virtual_devices,
+            "monitor_self": self.cfg.monitor_self,
+            "self_capture_blocked": True,
+            "ok": True,
+        }
 
 
 # --------------------------------------------------------------------------- Linux: PulseAudio / PipeWire
@@ -201,11 +210,19 @@ class PulseBackend(Backend):
                                       f"source_name={VIRTUAL_SOURCE}",
                                       f"source_properties=device.description={VIRTUAL_LABEL.replace(' ', '-')}"]))
             notes.append(f"created virtual microphone '{VIRTUAL_LABEL}'")
-        if self.cfg.monitor_self and "module-loopback" not in mods.replace(VIRTUAL_SINK, ""):
+        # Identify our own loopback by its exact source, not merely the existence
+        # of an unrelated PipeWire loopback. Never make a second monitor of our mic.
+        ours = any("module-loopback" in line and f"source={VIRTUAL_SINK}.monitor" in line
+                   for line in mods.splitlines())
+        if self.cfg.monitor_self and not ours:
             try:
-                self._loaded.append(_run(["pactl", "load-module", "module-loopback", f"source={VIRTUAL_SINK}.monitor",
-                                          "sink=@DEFAULT_SINK@", "latency_msec=30"]))
-                notes.append("monitoring: you will hear Mimic-5 in your headphones")
+                sink = self.default_sink()
+                if sink == VIRTUAL_SINK:
+                    notes.append("monitoring unavailable: default output is Mimic-5; select real headphones")
+                else:
+                    self._loaded.append(_run(["pactl", "load-module", "module-loopback",
+                                              f"source={VIRTUAL_SINK}.monitor", f"sink={sink}", "latency_msec=80"]))
+                    notes.append("monitoring: the same audio goes to your headphones and Mimic-5 microphone")
             except AudioError as exc:
                 notes.append(f"could not enable self-monitoring: {exc}")
         return notes
@@ -233,7 +250,10 @@ class PulseBackend(Backend):
         if which == "mic":
             return self.cfg.mic_source if self.cfg.mic_source != "auto" else "@DEFAULT_SOURCE@"
         if self.cfg.capture_source != "auto":
-            return self.cfg.capture_source
+            choice = self.cfg.capture_source
+            if choice in (VIRTUAL_SOURCE, VIRTUAL_SINK, f"{VIRTUAL_SINK}.monitor"):
+                raise AudioError("Cannot capture Mimic-5's own output; choose a physical output monitor")
+            return choice
         sink = self.default_sink()
         if sink == VIRTUAL_SINK:
             raise AudioError("your default output is the Mimic-5 virtual device; pick your headphones as the default output")
@@ -250,6 +270,22 @@ class PulseBackend(Backend):
         cmd = ["pacat", "--playback", f"--device={sink}", "--format=s16le", f"--rate={rate}", "--channels=1",
                "--latency-msec=40", "--client-name=Mimic-5", "--stream-name=Mimic-5 voice"]
         return _PipeOutput(cmd)
+
+    def verify_routing(self) -> dict:
+        mods = self._modules()
+        loopbacks = [ln for ln in mods.splitlines() if "module-loopback" in ln and f"source={VIRTUAL_SINK}.monitor" in ln]
+        sink = self.default_sink()
+        cap_src = self._source_for("loopback")
+        return {
+            "backend": self.name,
+            "default_sink": sink,
+            "capture_source": cap_src,
+            "virtual_sink_present": VIRTUAL_SINK in mods,
+            "virtual_source_present": VIRTUAL_SOURCE in mods,
+            "loopback_count": len(loopbacks),
+            "self_capture_blocked": cap_src not in (VIRTUAL_SOURCE, VIRTUAL_SINK, f"{VIRTUAL_SINK}.monitor"),
+            "ok": sink != VIRTUAL_SINK and len(loopbacks) <= 1,
+        }
 
     def checks(self) -> list[Check]:
         out = [Check(t, bool(shutil.which(t)), shutil.which(t) or "not found (install pulseaudio-utils / pipewire-pulse)", True)

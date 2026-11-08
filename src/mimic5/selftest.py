@@ -54,6 +54,12 @@ def run_selftest(verbose: bool = True, seed: int = 11) -> int:
     R = _Report(verbose)
     t_start = time.perf_counter()
     cfg = Config()
+    # This synthetic test exercises the historical multi-voice planner; the
+    # shipped application uses strict single-speaker defaults for real voices.
+    cfg.planner.mode = "natural"
+    cfg.planner.mimic_strict = False
+    cfg.planner.substitute = True
+    cfg.planner.skip_missing = True
     cfg.planner.seed = 1
     rng = np.random.default_rng(5)
     if verbose:

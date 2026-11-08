@@ -267,6 +267,9 @@ def test_cli_daemon_end_to_end(tmp_path, capsys):
     from mimic5.control import send as _send
 
     assert main(["demo", "--profile", "d"]) == 0
+    # This test intentionally checks the historical multi-speaker demo behavior.
+    assert main(["config", "set", "planner.mode=natural", "planner.mimic_strict=false",
+                 "planner.substitute=true", "planner.skip_missing=true"]) == 0
     cfg = Config.load()
     port = 47000 + (int(time.time()) % 900)
     t = threading.Thread(target=lambda: main(["daemon", "--profile", "d", "--no-listen", "--no-virtual", "--port", str(port), "--quiet"]),

@@ -1,19 +1,19 @@
 """Speech recognition with word timestamps.
 
 Mimic-5 only needs *where each word starts and ends* in an utterance, so it uses
-Vosk's small Kaldi model (about 40 MB, streams on a dual-core laptop, returns
-per-word timings). The interface is tiny, so other engines can be plugged in
-(a faster-whisper wrapper is ~20 lines) and other languages are just another
-model folder.
+Vosk's Kaldi recogniser (streams on a dual-core laptop, returns per-word timings).
+The interface is tiny, so other engines can be plugged in and other languages are
+just another model folder.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import json
 import os
-import sys
-from dataclasses import dataclass, field
 from pathlib import Path
+import sys
+import threading
 from typing import Protocol
 
 import numpy as np
@@ -51,6 +51,14 @@ def resolve_model_dir(name_or_path: str) -> Path | None:
     """A Vosk model folder from a name under the models directory, or an explicit path. Handles one level of nesting."""
     p = Path(name_or_path).expanduser()
     cands = [p] if p.is_absolute() else [root / name_or_path for root in model_roots()]
+    # Reuse a pre-existing VoxSplice Vosk download instead of downloading it again.
+    # Prioritize the user's downloaded L-Graph model first, then small-en.
+    # Do not search the real home when tests/portable installs specify MIMIC5_HOME.
+    if name_or_path in {"default-en", "auto"} and not os.environ.get("MIMIC5_HOME"):
+        cands.extend([
+            Path.home() / ".local/share/voxsplice/models/vosk-lgraph-en/vosk-model-en-us-0.22-lgraph",
+            Path.home() / ".local/share/voxsplice/models/vosk-small-en/vosk-model-small-en-us-0.15",
+        ])
     for c in cands:
         for d in (c, *([x for x in c.iterdir() if x.is_dir()] if c.is_dir() else [])):
             if (d / "am").is_dir() or (d / "final.ext.raw").exists() or ((d / "conf").is_dir() and (d / "graph").exists()):
@@ -66,6 +74,40 @@ def find_models() -> list[str]:
 # --------------------------------------------------------------------------- Vosk
 
 
+def _prepare_for_asr(samples: np.ndarray) -> tuple[np.ndarray, float]:
+    """Trim dead leading/trailing silence and normalize quiet speech so Vosk decodes faster and cleaner.
+
+    Returns ``(trimmed_samples, lead_offset_seconds)`` so word timestamps map back to the original buffer.
+    """
+    x = np.asarray(samples, dtype=np.float32)
+    if x.size < SR // 10:
+        return x, 0.0
+    hop = SR // 100
+    n_f = x.size // hop
+    if n_f < 4:
+        return x, 0.0
+    frames = x[: n_f * hop].reshape(n_f, hop)
+    e = np.sqrt(np.mean(np.square(frames), axis=1))
+    pk = float(e.max())
+    if pk <= 1e-6:
+        return x, 0.0
+    floor = float(np.percentile(e, 10))
+    thr = max(floor * 2.0, pk * 0.04)
+    act = np.nonzero(e > thr)[0]
+    if act.size == 0:
+        return x, 0.0
+    # Keep 50 ms pre-roll and 70 ms post-roll for Kaldi acoustic context
+    f0 = max(0, int(act[0]) - 5)
+    f1 = min(n_f, int(act[-1]) + 8)
+    s0 = f0 * hop
+    s1 = min(x.size, f1 * hop)
+    trimmed = x[s0:s1].copy()
+    abs_pk = float(np.max(np.abs(trimmed)))
+    if 0.005 < abs_pk < 0.35:
+        trimmed = trimmed * min(0.55 / abs_pk, 6.0)
+    return trimmed, s0 / SR
+
+
 class VoskASR:
     def __init__(self, model_dir: str | os.PathLike[str], speaker_dir: str | os.PathLike[str] | None = None,
                  min_conf: float = 0.0):
@@ -77,20 +119,46 @@ class VoskASR:
         self.spk = vosk.SpkModel(str(speaker_dir)) if speaker_dir else None
         self.min_conf = min_conf
         self.model_dir = str(model_dir)
+        self._rec_lock = threading.Lock()
+        self._rec = None
 
-    def transcribe_ex(self, samples: np.ndarray) -> AsrResult:
-        pcm = f32_to_i16(np.concatenate([samples.astype(np.float32), np.zeros(int(0.25 * SR), np.float32)]))
+    def _make_recognizer(self):
         rec = self._vosk.KaldiRecognizer(self.model, SR)
         rec.SetWords(True)
         if self.spk is not None:
             rec.SetSpkModel(self.spk)
+        return rec
+
+    def transcribe_ex(self, samples: np.ndarray) -> AsrResult:
+        trimmed, lead_s = _prepare_for_asr(samples)
+        tail = np.zeros(int(0.12 * SR), np.float32)
+        pcm = f32_to_i16(np.concatenate([trimmed, tail]))
         raw = pcm.tobytes()
-        step = 8000
-        for i in range(0, len(raw), step * 2):
-            rec.AcceptWaveform(raw[i : i + step * 2])
-        res = json.loads(rec.FinalResult())
-        words = [WordStamp(str(w["word"]), float(w["start"]), float(w["end"]), float(w.get("conf", 1.0)))
-                 for w in res.get("result", ()) if w.get("word")]
+        with self._rec_lock:
+            rec = self._rec
+            if rec is None or not hasattr(rec, "Reset"):
+                rec = self._make_recognizer()
+                self._rec = rec
+            else:
+                try:
+                    rec.Reset()
+                except Exception:
+                    rec = self._rec = self._make_recognizer()
+            step = 32000
+            for i in range(0, len(raw), step):
+                rec.AcceptWaveform(raw[i : i + step])
+            res = json.loads(rec.FinalResult())
+        dur = samples.size / SR
+        words = [
+            WordStamp(
+                str(w["word"]),
+                min(dur, float(w["start"]) + lead_s),
+                min(dur + 0.25, float(w["end"]) + lead_s),
+                float(w.get("conf", 1.0)),
+            )
+            for w in res.get("result", ())
+            if w.get("word")
+        ]
         xv = np.asarray(res["spk"], np.float32) if res.get("spk") else None
         return AsrResult(words, res.get("text", ""), xv)
 

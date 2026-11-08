@@ -1,25 +1,22 @@
-"""The text side of Mimic-5: tokenising, canonical word forms, and "what could stand in for this word?".
+"""The text & phonetic side of Mimic-5: tokenising, canonical word forms, and multi-tier fallback.
 
-When the lobby never said the word you typed, the planner asks this module for
-stand-ins, best first:
+When the lobby never said the exact word you typed, the planner asks this module for
+real recorded stand-ins, strictly ordered by phonetic/acoustic fidelity:
 
-1. contractions both ways         ``im`` <-> ``i am``, ``dont`` <-> ``do not``
-2. homophones                     ``two`` -> ``too``, ``write`` -> ``right``
-3. synonyms / chat slang          ``human`` -> ``person`` / ``guy`` / ``dude``
-4. inflections                    ``walking`` -> ``walk``
-5. sounds-alike words in the bank ``wreck`` -> ``rack`` (consonant skeleton)
-6. optional embedding neighbours  (model2vec, only when installed)
-
-Nothing here is hard-wired to one language: ``Lexicon`` takes a language code
-and the English tables are simply the ``en`` data set.
+1. Exact recorded word / locked multi-word phrase
+2. Contractions & homophones (``im`` <-> ``i am``, ``two`` -> ``too``, ``there`` <-> ``their``)
+3. Recoverable subword segment from a longer recorded word (``playing`` -> ``play``, ``outside`` -> ``out``)
+4. Syllable-based compound reconstruction from recorded words (``outpost`` -> ``out`` + ``post``)
+5. Inflections & phoneme-sequence / consonant-skeleton approximations (``closest_recorded_sound``)
+6. Optional synonyms / static embeddings (only when semantic ``substitute=True`` is explicitly enabled)
 """
 
 from __future__ import annotations
 
-import re
 from collections.abc import Iterable
 from difflib import SequenceMatcher
 from functools import lru_cache
+import re
 from typing import Protocol
 
 import numpy as np
@@ -187,7 +184,7 @@ _EXPAND = dict(_CONTRACTIONS)
 _CONTRACT = {v: k for k, v in _CONTRACTIONS.items() if k not in {"cannot", "aint"}}
 
 
-# --------------------------------------------------------------------------- sounds-alike
+# --------------------------------------------------------------------------- phonetic & phoneme keys
 
 
 @lru_cache(maxsize=4096)
@@ -196,14 +193,35 @@ def sound_key(word: str) -> str:
     w = canon(word)
     if not w:
         return ""
-    for a, b in (("ough", "o"), ("augh", "af"), ("tion", "sn"), ("sion", "sn"), ("ph", "f"), ("ck", "k"),
-                 ("qu", "kw"), ("x", "ks"), ("wr", "r"), ("kn", "n"), ("gn", "n"), ("ght", "t"),
-                 ("th", "t"), ("sh", "s"), ("ch", "c"), ("wh", "w"), ("c", "k"), ("z", "s"), ("q", "k"),
-                 ("dg", "j"), ("g", "g")):
+    for a, b in (
+        ("ough", "o"), ("augh", "af"), ("tion", "sn"), ("sion", "sn"), ("ph", "f"), ("ck", "k"),
+        ("qu", "kw"), ("x", "ks"), ("wr", "r"), ("kn", "n"), ("gn", "n"), ("ght", "t"),
+        ("th", "t"), ("sh", "s"), ("ch", "c"), ("wh", "w"), ("c", "k"), ("z", "s"), ("q", "k"),
+        ("dg", "j"), ("g", "g"),
+    ):
         w = w.replace(a, b)
     head, tail = w[0], re.sub(r"[aeiouyhw]", "", w[1:])
     key = head + tail
     return re.sub(r"(.)\1+", r"\1", key)
+
+
+@lru_cache(maxsize=8192)
+def phoneme_key(word: str) -> str:
+    """Compact English grapheme-to-phoneme approximation preserving vowel nuclei and consonant classes."""
+    w = canon(word)
+    if not w:
+        return ""
+    if len(w) > 3 and w.endswith("e") and w[-2] not in "aeiouy":
+        w = w[:-1]
+    for a, b in (
+        ("tion", "shun"), ("sion", "zhun"), ("ough", "o"), ("igh", "ai"), ("eigh", "ei"),
+        ("ee", "i"), ("ea", "i"), ("oo", "u"), ("ou", "au"), ("ow", "au"), ("ai", "ei"), ("ay", "ei"),
+        ("oa", "o"), ("ph", "f"), ("sh", "S"), ("ch", "C"), ("th", "T"), ("ck", "k"), ("qu", "kw"),
+        ("wr", "r"), ("kn", "n"), ("gn", "n"), ("wh", "w"), ("dg", "j"), ("ng", "N"),
+    ):
+        w = w.replace(a, b)
+    w = w.replace("c", "k").replace("q", "k").replace("x", "ks").replace("y", "i")
+    return re.sub(r"(.)\1+", r"\1", w)
 
 
 def sound_sim(a: str, b: str) -> float:
@@ -211,6 +229,25 @@ def sound_sim(a: str, b: str) -> float:
     if not ka or not kb or ka[0] != kb[0]:
         return 0.0
     return SequenceMatcher(None, ka, kb).ratio()
+
+
+@lru_cache(maxsize=30000)
+def _fallback_score(a: str, b: str) -> float:
+    """Cheap approximate English sound ranking, no downloaded model required.
+
+    Combines phoneme-sequence similarity, consonant skeleton, onset/coda match, and spelling.
+    """
+    x, y = canon(a), canon(b)
+    if not x or not y:
+        return 0.0
+    cx, cy = sound_key(x), sound_key(y)
+    px, py = phoneme_key(x), phoneme_key(y)
+    spelling = SequenceMatcher(None, x, y).ratio()
+    consonants = SequenceMatcher(None, cx, cy).ratio()
+    phonemes = SequenceMatcher(None, px, py).ratio()
+    onset = 1.0 if (px[:1] == py[:1] or cx[:1] == cy[:1]) else 0.0
+    ending = 1.0 if len(px) >= 2 and len(py) >= 2 and px[-1:] == py[-1:] else 0.0
+    return min(0.90, 0.22 * spelling + 0.30 * consonants + 0.28 * phonemes + 0.12 * onset + 0.08 * ending)
 
 
 # --------------------------------------------------------------------------- embeddings (optional)
@@ -240,8 +277,10 @@ class Model2VecEmbedder:
 def _inflections(w: str) -> list[str]:
     """Plausible base forms / siblings of an English word (cheap suffix rules)."""
     out: list[str] = []
-    for suf, rep in (("ing", ""), ("ing", "e"), ("ed", ""), ("ed", "e"), ("es", ""), ("s", ""), ("ly", ""), ("er", ""),
-                     ("ers", ""), ("est", "")):
+    for suf, rep in (
+        ("ing", ""), ("ing", "e"), ("ed", ""), ("ed", "e"), ("es", ""), ("s", ""), ("ly", ""),
+        ("er", ""), ("ers", ""), ("est", ""),
+    ):
         if w.endswith(suf) and len(w) - len(suf) >= 2:
             base = w[: -len(suf)] + rep
             out.append(base)
@@ -254,7 +293,7 @@ def _inflections(w: str) -> list[str]:
 
 
 class Lexicon:
-    """Substitution knowledge. Cheap to build; the optional embedder is only used when supplied."""
+    """Substitution and phonetic-fallback knowledge."""
 
     def __init__(self, language: str = "en", embedder: Embedder | None = None):
         self.language = language
@@ -263,10 +302,11 @@ class Lexicon:
         self._key_index: dict[str, list[str]] = {}
         self._emb_words: list[str] = []
         self._emb_mat: np.ndarray | None = None
+        self._rough_cache: dict[tuple, list[tuple[str, float, str]]] = {}
 
     # ---- static alternatives (no vocabulary needed) ------------------------------
-    def alternatives(self, text: str) -> list[tuple[str, float, str]]:
-        """Alternative *texts* for a span, as ``(text, similarity, kind)`` best-first."""
+    def exact_equivalents(self, text: str) -> list[tuple[str, float, str]]:
+        """Contractions and homophones that preserve exact spoken sound without semantic guessing."""
         out: list[tuple[str, float, str]] = []
         if text in _EXPAND:
             out.append((_EXPAND[text], 0.97, "expand"))
@@ -274,13 +314,66 @@ class Lexicon:
             out.append((_CONTRACT[text], 0.93, "contract"))
         if " " not in text:
             out.extend((v, s, "homophone") for v, s in _HOMO.get(text, ()))
+        out.sort(key=lambda t: -t[1])
+        return out
+
+    def alternatives(self, text: str) -> list[tuple[str, float, str]]:
+        """Alternative *texts* for a span, as ``(text, similarity, kind)`` best-first."""
+        out = self.exact_equivalents(text)
+        if " " not in text:
             out.extend((v, s, "synonym") for v, s in _SYN.get(text, ()))
         out.sort(key=lambda t: -t[1])
         return out
 
+    # ---- subword & syllable recovery from recorded vocabulary --------------------
+    def subword_sources(
+        self, word: str, vocab: Iterable[str]
+    ) -> list[tuple[str, float, tuple[float, float]]]:
+        """Find longer recorded words in ``vocab`` that contain ``word`` as a recoverable prefix or suffix.
+
+        Returns ``[(source_word, similarity, (start_frac, end_frac)), ...]``.
+        """
+        w = canon(word)
+        if len(w) < 3 or " " in w:
+            return []
+        from mimic5.align import syllables
+
+        w_syl = max(1, syllables(w))
+        out: list[tuple[str, float, tuple[float, float]]] = []
+        for cand in vocab:
+            if " " in cand or len(cand) <= len(w) or len(cand) > len(w) + 6:
+                continue
+            c_syl = max(1, syllables(cand))
+            if cand.startswith(w):
+                frac = min(0.88, max(0.35, (w_syl / max(c_syl, w_syl + 0.5)) * 0.85 + 0.15 * (len(w) / len(cand))))
+                out.append((cand, 0.76, (0.0, round(frac, 3))))
+            elif cand.endswith(w) and len(cand) - len(w) >= 2:
+                frac = min(0.85, max(0.35, (w_syl / max(c_syl, w_syl + 0.5)) * 0.85 + 0.15 * (len(w) / len(cand))))
+                out.append((cand, 0.72, (round(1.0 - frac, 3), 1.0)))
+        out.sort(key=lambda t: (-t[1], len(t[0])))
+        return out[:4]
+
+    def syllable_decomposition(self, word: str, vocab: set[str]) -> list[tuple[list[str], float]]:
+        """Check whether ``word`` can be reconstructed by concatenating 2 recorded sub-words/syllables in ``vocab``."""
+        w = canon(word)
+        if len(w) < 4 or " " in w:
+            return []
+        out: list[tuple[list[str], float]] = []
+        for k in range(2, len(w) - 1):
+            left, right = w[:k], w[k:]
+            if left in vocab and right in vocab:
+                out.append(([left, right], 0.74))
+        return out[:2]
+
     # ---- vocabulary-aware neighbours ---------------------------------------------
-    def neighbors(self, word: str, vocab: Iterable[str], version: object = None, k: int = 6,
-                  min_sim: float = 0.6) -> list[tuple[str, float, str]]:
+    def neighbors(
+        self,
+        word: str,
+        vocab: Iterable[str],
+        version: object = None,
+        k: int = 6,
+        min_sim: float = 0.6,
+    ) -> list[tuple[str, float, str]]:
         """Words that *are in the bank* and could stand in for ``word``."""
         vset = vocab if isinstance(vocab, (set, frozenset, dict)) else set(vocab)
         found: dict[str, tuple[float, str]] = {}
@@ -304,6 +397,28 @@ class Lexicon:
                 pass
         ranked = sorted(((w, s, kind) for w, (s, kind) in found.items()), key=lambda t: -t[1])
         return ranked[:k]
+
+    def closest_recorded_sound(
+        self,
+        text: str,
+        vocab: Iterable[str],
+        k: int = 5,
+        version: object = None,
+    ) -> list[tuple[str, float, str]]:
+        """Find the nearest stored pronunciations, even when none is a great fit."""
+        key = (text, version, k)
+        if version is not None and key in self._rough_cache:
+            return self._rough_cache[key]
+        ranked = sorted(
+            ((_fallback_score(text, w), w) for w in vocab if w and " " not in w and w != text),
+            key=lambda x: (-x[0], abs(len(x[1]) - len(text)), x[1]),
+        )
+        result = [(w, max(0.01, sim), "phonetic-approx") for sim, w in ranked[:k]]
+        if version is not None:
+            if len(self._rough_cache) >= 2048:
+                self._rough_cache.clear()
+            self._rough_cache[key] = result
+        return result
 
     def _refresh(self, vset: set[str] | frozenset[str] | dict, version: object) -> None:
         if version is not None and version == self._vocab_ver:

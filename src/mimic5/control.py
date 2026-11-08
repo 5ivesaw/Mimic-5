@@ -1,6 +1,6 @@
 """The control channel: a tiny UDP protocol on 127.0.0.1 so anything can drive Mimic-5.
 
-``mimic5 say``, the quick-type pill, a Stream Deck button, a shell script or a
+``mimic5 say``, ``mimic5 echo``, the quick-type pill, a Stream Deck button, a shell script or a
 game mod all speak the same thing. One datagram = one command; the daemon
 answers with one JSON datagram.
 
@@ -8,11 +8,13 @@ Plain text (easiest, what a game mod should send)::
 
     hello i am really human          -> say that
     say hello there                  -> same, explicit
+    echo | repeat                    -> immediately replay the last captured voice segment (latest_clip.wav)
     mode chaos | speaker bob | stats | ping | interrupt | ptt down | ptt up | pill toggle | pause | resume | show | quit
 
 JSON (when you need options)::
 
     {"cmd": "say", "text": "hello", "mode": "mimic", "speaker": "voice 2", "token": "..."}
+    {"cmd": "echo"}
 
 The socket is bound to loopback only. Set ``control.token`` in the config if other
 programs on the machine should not be able to make you talk.
@@ -30,7 +32,10 @@ from mimic5 import __version__
 from mimic5.config import ControlCfg
 from mimic5.engine import Engine
 
-COMMANDS = {"say", "mode", "speaker", "stats", "ping", "ptt", "interrupt", "pill", "pause", "resume", "quit", "bank", "show"}
+COMMANDS = {
+    "say", "echo", "repeat", "mode", "speaker", "stats", "ping", "ptt",
+    "interrupt", "pill", "pause", "resume", "quit", "bank", "show",
+}
 Handler = Callable[[dict], dict]
 
 
@@ -140,6 +145,10 @@ class ControlServer:
                 return {"ok": False, "error": "rate limited"}
             res = eng.say(arg, msg.get("mode"), msg.get("speaker"))
             return {"ok": True, **res.summary(eng.speaker_names())}
+        if cmd in ("echo", "repeat"):
+            if not self._allow():
+                return {"ok": False, "error": "rate limited"}
+            return eng.echo_last_clip()
         if cmd == "mode":
             return {"ok": True, "mode": eng.set_mode(arg or str(msg.get("mode", "natural")))}
         if cmd == "speaker":

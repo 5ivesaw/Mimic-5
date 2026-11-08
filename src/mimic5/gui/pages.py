@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+import os
 from pathlib import Path
+import sys
 
 from PySide6.QtCore import QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QKeySequence, QPixmap, QShortcut
@@ -135,7 +136,7 @@ class HomePage(Page):
         lay.setSpacing(16)
 
         head = QHBoxLayout()
-        head.setSpacing(18)
+        head.setSpacing(14)
         self.orb = Orb(84)
         head.addWidget(self.orb)
         col = QVBoxLayout()
@@ -147,6 +148,13 @@ class HomePage(Page):
         col.addWidget(self.sub)
         col.addStretch(1)
         head.addLayout(col, 1)
+
+        self.btn_echo = QPushButton("  Echo last clip  ")
+        self.btn_echo.setObjectName("echo")
+        self.btn_echo.setToolTip("Immediately replay the most recently completed speech segment (latest_clip.wav) without waiting for transcription (Ctrl+E)")
+        self.btn_echo.clicked.connect(lambda: ctx.bridge.echo_async())
+        head.addWidget(self.btn_echo, 0, Qt.AlignmentFlag.AlignVCenter)
+
         self.btn_pill = QPushButton("  Quick type  ")
         self.btn_pill.setObjectName("primary")
         self.btn_pill.setToolTip("Show the round quick-type pill")
@@ -199,22 +207,27 @@ class HomePage(Page):
         modes.body.addWidget(self.mode_help)
         lay.addWidget(modes)
 
-        act = Card("Activity")
+        act = Card("Activity", "New speech segments are saved immediately to latest_clip.wav for instant Echo while Vosk indexes words into the bank.")
         self.feed = QListWidget()
         self.feed.setMinimumHeight(170)
         self.feed.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.feed.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         act.body.addWidget(self.feed)
+        self.pipeline_hint = label("", "hint", True)
+        act.body.addWidget(self.pipeline_hint)
         self.btn_learn = QPushButton("Pause learning")
         self.btn_learn.clicked.connect(self._toggle_learning)
         self.btn_stop = QPushButton("Stop talking")
         self.btn_stop.clicked.connect(lambda: eng.interrupt())
-        act.body.addLayout(row(self.btn_learn, self.btn_stop, 1))
+        self.btn_echo_act = QPushButton("Echo last clip now")
+        self.btn_echo_act.setObjectName("echo")
+        self.btn_echo_act.clicked.connect(lambda: ctx.bridge.echo_async())
+        act.body.addLayout(row(self.btn_learn, self.btn_stop, self.btn_echo_act, 1))
         lay.addWidget(act)
         lay.addStretch(1)
 
         self._timer = QTimer(self)
-        self._timer.setInterval(1000)
+        self._timer.setInterval(450)
         self._timer.timeout.connect(self.refresh)
         self._last_error = ""
         self.refresh()
@@ -247,7 +260,7 @@ class HomePage(Page):
 
     def _log(self, text: str) -> None:
         self.feed.insertItem(0, QListWidgetItem(text))
-        while self.feed.count() > 80:
+        while self.feed.count() > 100:
             self.feed.takeItem(self.feed.count() - 1)
 
     # -- data ---------------------------------------------------------------------------------
@@ -263,6 +276,17 @@ class HomePage(Page):
         self.tiles["speakers"].set_value(str(s.get("speakers", 0)))
         self.tiles["bank"].set_value(f"{float(s.get('disk_mb', 0.0)):.1f}")
         self.btn_learn.setText("Pause learning" if eng.learning else "Resume learning")
+        latest_s = float(s.get("latest_clip_s", 0.0))
+        if latest_s > 0:
+            self.btn_echo.setText(f"  Echo last clip ({latest_s:.1f}s)  ")
+        lat = s.get("latency") or {}
+        q = int(s.get("queued_utterances", 0) or 0)
+        rec = bool(s.get("recognizing", False))
+        self.pipeline_hint.setText(
+            f"Pipeline timings — Echo ready: {lat.get('echo_ready_ms', 0):.1f} ms · "
+            f"ASR: {lat.get('asr_ms', 0):.0f} ms · Slice: {lat.get('align_slice_ms', 0):.1f} ms · "
+            f"DB: {lat.get('db_commit_ms', 0):.1f} ms · Pending queue: {q + (1 if rec else 0)}"
+        )
         mode = str(s.get("mode", "natural"))
         if mode in self.chips and not self.chips[mode].isChecked():
             self.chips[mode].setChecked(True)
@@ -288,13 +312,28 @@ class HomePage(Page):
             frac = db_to_frac(float(d.get("db", -100.0)))
             self.meter.set_db(float(d.get("db", -100.0)), float(d.get("floor", -100.0)), bool(d.get("speaking")), bool(d.get("muted")))
             self.orb.set_level(frac)
+        elif kind == "latest_clip":
+            secs = float(d.get("seconds", 0.0))
+            if secs > 0:
+                self.btn_echo.setText(f"  Echo last clip ({secs:.1f}s)  ")
+                self._log(f"◎ ready to Echo: latest_clip.wav ({secs:.1f}s trimmed, transcribing words…)")
+        elif kind == "recognizing":
+            self._log(f"◌ Recognizing captured speech ({d.get('seconds', 0):.1f}s)…")
+            self.refresh()
+        elif kind == "recognition_done":
+            self.refresh()
+        elif kind == "echoed":
+            self._log(f"↻ Replaying {d.get('seconds', d.get('duration', 0)):.1f}s recorded audio")
+            self.refresh()
         elif kind == "learned":
             if d.get("added"):
                 self._log("● " + describe_learned(d))
                 self.orb.flash()
+            self.refresh()
         elif kind == "said":
             t = describe_said(d)
             self._log(f"▶ you: “{elide(str(d.get('text', '')), 60)}”   {t.title}")
+            self.refresh()
         elif kind == "error":
             msg = f"! {d.get('where', '')}: {d.get('message', '')}"
             if msg != self._last_error:
@@ -313,7 +352,7 @@ class SayPage(Page):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(16)
-        lay.addLayout(titled("Say", "Type anything. Mimic-5 rebuilds it from words the lobby already said and plays it through the virtual microphone."))
+        lay.addLayout(titled("Say", "Type anything to stitch it from the word bank, or click Echo last clip to immediately repeat what someone just said."))
 
         card = Card()
         self.text = QPlainTextEdit()
@@ -333,12 +372,26 @@ class SayPage(Page):
         self.voice.currentIndexChanged.connect(self._voice_changed)
         self.btn_stop = QPushButton("Stop")
         self.btn_stop.clicked.connect(lambda: ctx.engine.interrupt())
+        self.btn_echo = QPushButton("Echo last clip")
+        self.btn_echo.setObjectName("echo")
+        self.btn_echo.setToolTip("Immediately replay latest_clip.wav (trimmed speech, no transcription wait)")
+        self.btn_echo.clicked.connect(lambda: ctx.bridge.echo_async())
         self.btn_file = QPushButton("Save as WAV…")
         self.btn_file.clicked.connect(self.render_to_file)
         self.btn_speak = QPushButton("  Speak  ")
         self.btn_speak.setObjectName("primary")
         self.btn_speak.clicked.connect(self.speak)
-        card.body.addLayout(row(label("Mode", "muted"), self.mode, label("Voice", "muted"), self.voice, 1, self.btn_stop, self.btn_file, self.btn_speak))
+        card.body.addLayout(row(label("Mode", "muted"), self.mode, label("Voice", "muted"), self.voice, 1, self.btn_stop, self.btn_echo, self.btn_file, self.btn_speak))
+
+        self.sw_approx = Switch(ctx.cfg.planner.phonetic_fallback, ctx.theme)
+        self.sw_approx.toggled.connect(self._approx_toggled)
+        self.sw_strict = Switch(ctx.cfg.planner.mimic_strict, ctx.theme)
+        self.sw_strict.toggled.connect(self._strict_toggled)
+        card.body.addLayout(row(
+            self.sw_approx, label("Approximate missing words (subword / syllable / closest sound)", "muted"),
+            self.sw_strict, label("Strict single-speaker (Mimic mode)", "muted"),
+            1,
+        ))
         lay.addWidget(card)
 
         res = Card("Last result")
@@ -367,9 +420,15 @@ class SayPage(Page):
 
         self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
-        self._preview_timer.setInterval(160)
+        self._preview_timer.setInterval(120)
         self._preview_timer.timeout.connect(self._preview)
         self.refresh()
+
+    def apply_theme(self, theme: str) -> None:
+        self.sw_approx.theme = theme
+        self.sw_strict.theme = theme
+        self.sw_approx.update()
+        self.sw_strict.update()
 
     # -- helpers ------------------------------------------------------------------------------
     def _mode_key(self) -> str:
@@ -387,6 +446,15 @@ class SayPage(Page):
 
     def _voice_changed(self, _i: int) -> None:
         self.ctx.engine.set_speaker(self._voice_key())
+        self._preview_timer.start()
+
+    def _approx_toggled(self, on: bool) -> None:
+        self.ctx.cfg.planner.phonetic_fallback = bool(on)
+        self._preview_timer.start()
+
+    def _strict_toggled(self, on: bool) -> None:
+        self.ctx.cfg.planner.mimic_strict = bool(on)
+        self._preview_timer.start()
 
     def refresh(self) -> None:
         eng = self.ctx.engine
@@ -396,6 +464,12 @@ class SayPage(Page):
         if i >= 0:
             self.mode.setCurrentIndex(i)
         self.mode.blockSignals(False)
+        self.sw_approx.blockSignals(True)
+        self.sw_approx.setChecked(bool(eng.cfg.planner.phonetic_fallback))
+        self.sw_approx.blockSignals(False)
+        self.sw_strict.blockSignals(True)
+        self.sw_strict.setChecked(bool(eng.cfg.planner.mimic_strict))
+        self.sw_strict.blockSignals(False)
         names = [s.label for s in eng.store.speakers()]
         current = self._voice_key() or eng.cfg.planner.speaker
         self.voice.blockSignals(True)
@@ -406,6 +480,8 @@ class SayPage(Page):
         j = self.voice.findData(current)
         self.voice.setCurrentIndex(j if j >= 0 else 0)
         self.voice.blockSignals(False)
+        if eng.latest_clip_duration > 0:
+            self.btn_echo.setText(f"Echo last clip ({eng.latest_clip_duration:.1f}s)")
 
     def showEvent(self, event) -> None:  # noqa: N802
         self.refresh()
@@ -455,15 +531,28 @@ class SayPage(Page):
             t = describe_said(d)
             self.res_head.setText(f"{t.glyph}  {t.title}")
             miss = d.get("missing") or []
-            self.res_missing.setText("Skipped (not heard yet): " + ", ".join(str(m) for m in miss) if miss else "")
+            approx = d.get("approximated") or []
+            notes: list[str] = []
+            if approx:
+                notes.append("Approximate sounds: " + ", ".join(f"{x.get('requested')} ≈ {x.get('played')}" for x in approx[:8] if isinstance(x, dict)))
+            if miss:
+                notes.append("Skipped (not heard yet): " + ", ".join(str(m) for m in miss))
+            self.res_missing.setText(" | ".join(notes))
             self.res_plan.setPlainText(str(d.get("plan", "")))
-            it = QListWidgetItem(str(d.get("text", "")))
-            self.hist.insertItem(0, it)
-            while self.hist.count() > 60:
-                self.hist.takeItem(self.hist.count() - 1)
+            said_text = str(d.get("text", ""))
+            if said_text and not said_text.startswith("[Echo"):
+                it = QListWidgetItem(said_text)
+                self.hist.insertItem(0, it)
+                while self.hist.count() > 60:
+                    self.hist.takeItem(self.hist.count() - 1)
+        elif kind == "latest_clip":
+            secs = float(d.get("seconds", 0.0))
+            if secs > 0:
+                self.btn_echo.setText(f"Echo last clip ({secs:.1f}s)")
         elif kind == "mode":
             self.refresh()
         elif kind == "learned":
+            self.refresh()
             self._preview_timer.start()
 
 
@@ -485,7 +574,7 @@ class BankPage(Page):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(16)
-        lay.addLayout(titled("Clip bank", "Everything Mimic-5 has collected. Pinned clips and voices are never evicted when the disk cap is reached."))
+        lay.addLayout(titled("Clip bank", "All captured clips persist permanently by default and appear here live as soon as they are transcribed."))
         self.summary = label("", "muted")
         lay.addWidget(self.summary)
 
@@ -530,10 +619,13 @@ class BankPage(Page):
         b_starter = QPushButton("Starter pack\u2026")
         b_starter.setToolTip("Record about 160 basic words yourself so an empty lobby can still say something")
         b_starter.clicked.connect(self.starter_dialog)
+        b_repair = QPushButton("Repair missing audio")
+        b_repair.setToolTip("Relink or recover missing audio segment files from backups without deleting metadata")
+        b_repair.clicked.connect(self.repair_audio)
         b_clear = QPushButton("Clear bank…")
         b_clear.setObjectName("danger")
         b_clear.clicked.connect(self.clear_bank)
-        cl.addLayout(row(b_pin, b_exp, b_import, b_starter, 1, b_del, b_clear))
+        cl.addLayout(row(b_pin, b_exp, b_import, b_starter, b_repair, 1, b_del, b_clear))
         self.tabs.addTab(clips, "Clips")
 
         # --- voices --------------------------------------------------------------------------
@@ -567,10 +659,40 @@ class BankPage(Page):
         vl.addLayout(row(v_ren, v_pin, v_use, 1, v_forget))
         self.tabs.addTab(voices, "Voices")
 
+        # --- capture sessions ----------------------------------------------------------------
+        sessions = QWidget()
+        sl = QVBoxLayout(sessions)
+        sl.setContentsMargins(0, 8, 0, 0)
+        sl.setSpacing(10)
+        self.stable = QTableWidget(0, 4)
+        self.stable.setHorizontalHeaderLabels(["Session ID", "Voice", "Clips", "Utterance preview"])
+        self.stable.verticalHeader().setVisible(False)
+        self.stable.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.stable.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.stable.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.stable.setAlternatingRowColors(True)
+        self.stable.setMinimumHeight(260)
+        sh = self.stable.horizontalHeader()
+        for c in range(3):
+            sh.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
+        sh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        sl.addWidget(self.stable, 1)
+        s_del = QPushButton("Delete capture session…")
+        s_del.setObjectName("danger")
+        s_del.clicked.connect(self.delete_session)
+        sl.addLayout(row(1, s_del))
+        self.tabs.addTab(sessions, "Capture Sessions")
+
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
-        self._search_timer.setInterval(180)
+        self._search_timer.setInterval(120)
         self._search_timer.timeout.connect(self.refresh)
+
+        self._live_timer = QTimer(self)
+        self._live_timer.setSingleShot(True)
+        self._live_timer.setInterval(60)
+        self._live_timer.timeout.connect(self.refresh)
+
         ctx.bridge.task_done.connect(self._task_done)
         self.refresh()
 
@@ -597,9 +719,13 @@ class BankPage(Page):
     def refresh(self) -> None:
         eng = self.ctx.engine
         store = eng.store
+        sel_clips = set(self._selected_clip_ids())
+        sel_voice = self._selected_voice()
+        vscroll = self.table.verticalScrollBar().value()
+
         self.summary.setText(bank_summary(eng.stats()))
         names = {s.id: s.label for s in store.speakers()}
-        rows = list(store.search(self.search.text(), 400))
+        rows = list(store.search(self.search.text(), 500))
         col, asc = self._sort
         if col is not None:
             keys = {
@@ -624,6 +750,9 @@ class BankPage(Page):
             t.setItem(i, 4, _num_item(int(r.uses)))
             t.setItem(i, 5, _num_item(round(float(r.seconds), 2)))
             t.setItem(i, 6, QTableWidgetItem("●" if r.pinned else ""))
+            if r.id in sel_clips:
+                t.selectRow(i)
+        t.verticalScrollBar().setValue(vscroll)
 
         counts = store.clip_counts_by_speaker()
         speakers = store.speakers()
@@ -636,13 +765,31 @@ class BankPage(Page):
             v.setItem(i, 1, _num_item(counts.get(s.id, 0)))
             v.setItem(i, 2, _num_item(int(round(s.f0)) if s.f0 else 0))
             v.setItem(i, 3, QTableWidgetItem("●" if s.pinned else ""))
+            if sel_voice is not None and s.id == sel_voice:
+                v.selectRow(i)
+
+        sess_list = store.sessions(120)
+        st_tbl = self.stable
+        st_tbl.setRowCount(len(sess_list))
+        for i, sess in enumerate(sess_list):
+            it_id = _num_item(int(sess["utt_id"]))
+            it_id.setData(Qt.ItemDataRole.UserRole, int(sess["utt_id"]))
+            st_tbl.setItem(i, 0, it_id)
+            st_tbl.setItem(i, 1, QTableWidgetItem(str(sess["speaker_label"])))
+            st_tbl.setItem(i, 2, _num_item(int(sess["clips"])))
+            st_tbl.setItem(i, 3, QTableWidgetItem(str(sess["text"])))
 
     def on_event(self, kind: str, d: dict) -> None:
-        pass  # the bank page refreshes when it is shown or searched; live updates would fight the selection
+        if kind == "learned" and d.get("added"):
+            self._live_timer.start()
+        elif kind in ("speaker", "said"):
+            self._live_timer.start()
 
     # -- clip actions -------------------------------------------------------------------------
     def _selected_clip_ids(self) -> list[int]:
         out: list[int] = []
+        if self.table.selectionModel() is None:
+            return out
         for idx in self.table.selectionModel().selectedRows():
             it = self.table.item(idx.row(), 0)
             if it is not None:
@@ -663,8 +810,31 @@ class BankPage(Page):
             return
         if QMessageBox.question(self, APP_NAME, f"Delete {len(ids)} clip(s)?") != QMessageBox.StandardButton.Yes:
             return
-        for cid in ids:
-            self.ctx.engine.store.delete_clip(cid)
+        self.ctx.engine.store.delete_clips(ids)
+        self.refresh()
+
+    def repair_audio(self) -> None:
+        res = self.ctx.engine.store.repair_missing_audio()
+        self.refresh()
+        QMessageBox.information(
+            self,
+            APP_NAME,
+            f"Recovered {res.get('recovered', 0)} clip(s); {res.get('unavailable', 0)} still missing audio segment(s).",
+        )
+
+    def delete_session(self) -> None:
+        if self.stable.selectionModel() is None:
+            return
+        rows = self.stable.selectionModel().selectedRows()
+        if not rows:
+            return
+        it = self.stable.item(rows[0].row(), 0)
+        if it is None:
+            return
+        utt_id = int(it.data(Qt.ItemDataRole.UserRole))
+        if QMessageBox.question(self, APP_NAME, f"Delete all unpinned clips from capture session #{utt_id}?") != QMessageBox.StandardButton.Yes:
+            return
+        self.ctx.engine.store.delete_session(utt_id, keep_pinned=True)
         self.refresh()
 
     def export_selected(self) -> None:
@@ -731,6 +901,8 @@ class BankPage(Page):
 
     # -- voice actions ------------------------------------------------------------------------
     def _selected_voice(self) -> int | None:
+        if self.vtable.selectionModel() is None:
+            return None
         rows = self.vtable.selectionModel().selectedRows()
         if not rows:
             return None
@@ -781,12 +953,19 @@ class SetupPage(Page):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(16)
-        lay.addLayout(titled("Setup", "Audio routing, speech models and preferences."))
+        lay.addLayout(titled("Setup", "Audio routing, speech models, storage retention policy, and preferences."))
 
-        # --- virtual microphone --------------------------------------------------------------
-        mic = Card("Virtual microphone", "Pick this as the microphone in Discord / your game. Mimic-5 speaks into it.")
+        # --- virtual microphone & routing ----------------------------------------------------
+        mic = Card("Virtual microphone & routing", "Pick 'Mimic-5 Microphone' in Discord / your game. Control virtual mic creation and headphone monitoring separately.")
         self.mic_hint = label("", "", True)
         mic.body.addWidget(self.mic_hint)
+        self.sw_virt = Switch(cfg.audio.create_virtual_devices, ctx.theme)
+        self.sw_mon = Switch(cfg.audio.monitor_self, ctx.theme)
+        mic.body.addLayout(row(
+            self.sw_virt, label("Create virtual microphone (mimic5_source)"),
+            self.sw_mon, label("Headphone self-monitoring (hear what you broadcast)"),
+            1,
+        ))
         self.checks = label("", "hint", True)
         self.checks.setTextFormat(Qt.TextFormat.RichText)
         mic.body.addWidget(self.checks)
@@ -813,13 +992,23 @@ class SetupPage(Page):
         mod.body.addWidget(self.model_msg)
         lay.addWidget(mod)
 
-        # --- storage -------------------------------------------------------------------------
-        sto = Card("Storage", "A hard ceiling. When it is full, the lowest-value unpinned clips make room for new ones.")
+        # --- storage & retention -------------------------------------------------------------
+        sto = Card("Storage & Retention Policy", "Permanent mode (default) never deletes recordings automatically. Managed mode is optional and previews any cleanup first.")
+        self.policy = QComboBox()
+        self.policy.addItem("Permanent (never auto-delete)", "permanent")
+        self.policy.addItem("Managed storage (optional limits)", "managed")
+        self.policy.setCurrentIndex(max(0, self.policy.findData(cfg.storage.policy)))
         self.cap = QSpinBox()
-        self.cap.setRange(20, 5000)
+        self.cap.setRange(0, 500000)
+        self.cap.setSpecialValueText("Unlimited")
         self.cap.setSingleStep(20)
         self.cap.setSuffix(" MB")
         self.cap.setValue(cfg.storage.cap_mb)
+        self.slots = QSpinBox()
+        self.slots.setRange(0, 500)
+        self.slots.setSpecialValueText("Unlimited")
+        self.slots.setSuffix(" variants/word")
+        self.slots.setValue(cfg.storage.slots_per_text)
         self.fmt = QComboBox()
         for k in FORMATS:
             self.fmt.addItem(k, k)
@@ -828,12 +1017,39 @@ class SetupPage(Page):
         self.retention.setRange(0, 365)
         self.retention.setSuffix(" days (0 = keep)")
         self.retention.setValue(cfg.storage.retention_days)
-        sto.body.addLayout(row(label("Disk cap", "muted"), self.cap, label("Format", "muted"), self.fmt, label("Keep", "muted"), self.retention, 1))
-        sto.body.addWidget(label("mulaw12k is the default: slightly crunchy, about 4x smaller than 16-bit. A new format applies to clips recorded from now on.", "hint", True))
+        sto.body.addLayout(row(label("Policy", "muted"), self.policy, label("Disk cap", "muted"), self.cap, label("Variants", "muted"), self.slots, 1))
+        sto.body.addLayout(row(label("Format", "muted"), self.fmt, label("Keep", "muted"), self.retention, 1))
+        sto.body.addWidget(label(
+            "Permanent mode keeps every recorded word variant indefinitely and pauses capture if free disk drops below 64 MB. "
+            "Managed mode only prunes unpinned clips if you explicitly configure limits above.",
+            "hint",
+            True,
+        ))
         b2 = QPushButton("Open data folder")
         b2.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(cfg.profile_dir()))))
-        sto.body.addLayout(row(b2, 1))
+        backup_btn = QPushButton("Back up saved voices now")
+        backup_btn.clicked.connect(lambda: self.ctx.bridge.run_task(
+            "bank_backup", lambda: str(self.ctx.engine.store.backup(keep=self.ctx.cfg.storage.backup_keep))))
+        restore_btn = QPushButton("Restore from backup…")
+        restore_btn.clicked.connect(self.restore_backup_dialog)
+        preview_btn = QPushButton("Preview proposed deletions")
+        preview_btn.clicked.connect(self.preview_deletions)
+        sto.body.addLayout(row(b2, backup_btn, restore_btn, preview_btn, 1))
+        self.backup_status = label("Automatic backup: hourly (3 snapshots kept outside active bank).", "hint", True)
+        sto.body.addWidget(self.backup_status)
         lay.addWidget(sto)
+
+        # --- missing words & voice matching --------------------------------------------------
+        fallback = Card("Missing words & voice matching", "Choose between strict exact-only output or closest-sounding subword/syllable/phonetic approximation.")
+        self.sw_phonetic = Switch(cfg.planner.phonetic_fallback, ctx.theme)
+        fallback.body.addLayout(row(self.sw_phonetic, label("Approximate missing words (subword slice -> syllable -> phoneme -> closest recorded sound)", "", True), 1))
+        fallback.body.addWidget(label(
+            "Exact phrases and words always take priority. Approximations appear as requested ≈ played in the Say results. "
+            "Turn this off for strict Accurate mode (never substitutes approximate sounds).",
+            "hint",
+            True,
+        ))
+        lay.addWidget(fallback)
 
         # --- pill & app ----------------------------------------------------------------------
         app = Card("Quick-type pill and app")
@@ -852,7 +1068,7 @@ class SetupPage(Page):
         self.sw_min = Switch(cfg.ui.start_minimized, ctx.theme)
         app.body.addLayout(row(self.sw_tray, label("Show a tray icon (closing the window keeps Mimic-5 running)"), 1))
         app.body.addLayout(row(self.sw_min, label("Start hidden in the tray"), 1))
-        app.body.addWidget(label("The global hotkey works on Windows and X11. On Wayland (GNOME, KDE, COSMIC) bind a shortcut to the command  mimic5 quick  in your system settings instead.", "hint", True))
+        app.body.addWidget(label("The global hotkey works on Windows and X11. On Wayland (GNOME, KDE, COSMIC) bind shortcuts to `mimic5 quick` (pill) and `mimic5 echo` (instant replay) in your system settings.", "hint", True))
         lay.addWidget(app)
 
         self.save_msg = label("", "ok")
@@ -866,10 +1082,9 @@ class SetupPage(Page):
         self.refresh()
 
     def apply_theme(self, theme: str) -> None:
-        self.sw_tray.theme = theme
-        self.sw_min.theme = theme
-        self.sw_tray.update()
-        self.sw_min.update()
+        for sw in (self.sw_virt, self.sw_mon, self.sw_phonetic, self.sw_tray, self.sw_min):
+            sw.theme = theme
+            sw.update()
 
     # -- refresh ------------------------------------------------------------------------------
     def showEvent(self, event) -> None:  # noqa: N802
@@ -887,12 +1102,44 @@ class SetupPage(Page):
             btn.setText("Installed ✓" if installed else "Download")
             btn.setEnabled(not installed)
         names = ", ".join(find_models()) or "none yet"
-        self.model_msg.setText(f"Installed speech models: {names}.  Active: {self.ctx.cfg.asr.model}")
+        self.model_msg.setText(f"Installed speech models: {names}.  Active: {self.ctx.cfg.asr.model}" + (" (external model loaded)" if Path(str(self.ctx.cfg.asr.model)).is_absolute() else ""))
 
     # -- actions ------------------------------------------------------------------------------
     def run_checks(self) -> None:
         self.checks.setText("Checking …")
         self.ctx.bridge.run_task("checks", lambda: [(c.ok, c.name, c.detail) for c in self.ctx.engine.backend.checks()])
+
+    def preview_deletions(self) -> None:
+        prev = self.ctx.engine.store.preview_cleanup(
+            cap_mb=int(self.cap.value()),
+            retention_days=int(self.retention.value()),
+            slots_per_text=int(self.slots.value()),
+        )
+        if prev["count"] == 0:
+            self.backup_status.setText("Deletion preview: 0 clips would be deleted under these settings.")
+        else:
+            sample = ", ".join(f"'{it['text']}' ({it['reason']})" for it in prev["items"][:5])
+            self.backup_status.setText(
+                f"Deletion preview: {prev['count']} unpinned clip(s) ({prev['mb']} MB) would be deleted — e.g. {sample}"
+            )
+
+    def restore_backup_dialog(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Restore voice bank backup", "", "Mimic-5 backup (*.tar.gz)")
+        if not path:
+            return
+        info = self.ctx.engine.store.verify_backup(path)
+        if not info.get("ok"):
+            QMessageBox.warning(self, APP_NAME, f"Backup verification failed:\n{info.get('error')}")
+            return
+        if QMessageBox.question(
+            self,
+            APP_NAME,
+            f"Restore backup with {info.get('clips', 0)} clips and {info.get('speakers', 0)} speakers?\n"
+            "(A safety snapshot of your current bank will be created first.)",
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        res = self.ctx.engine.store.restore_backup(path)
+        self.backup_status.setText(f"Restored {res.get('restored_clips', 0)} clips from {Path(path).name}.")
 
     def download(self, key: str) -> None:
         self.progress.show()
@@ -902,7 +1149,11 @@ class SetupPage(Page):
         self.ctx.bridge.run_task(f"model:{key}", lambda: str(fetch_model(key)))
 
     def _task_done(self, name: str, out: dict) -> None:
-        if name == "checks":
+        if name == "bank_backup":
+            self.backup_status.setText(
+                f"Voice bank backup saved: {out['result']}" if out.get("ok")
+                else f"Backup failed: {out.get('error')}")
+        elif name == "checks":
             if not out.get("ok"):
                 self.checks.setText(f"Could not run the check: {out.get('error')}")
                 return
@@ -940,7 +1191,35 @@ class SetupPage(Page):
             self.save_msg.style().unpolish(self.save_msg)
             self.save_msg.style().polish(self.save_msg)
             return
+
+        new_policy = str(self.policy.currentData() or "permanent")
+        if (
+            new_policy == "managed"
+            and cfg.storage.policy != "managed"
+            and os.environ.get("QT_QPA_PLATFORM") != "offscreen"
+        ):
+            prev = self.ctx.engine.store.preview_cleanup(
+                cap_mb=int(self.cap.value()),
+                retention_days=int(self.retention.value()),
+                slots_per_text=int(self.slots.value()),
+            )
+            ans = QMessageBox.question(
+                self,
+                APP_NAME,
+                f"Enable Managed Storage Mode?\n\n"
+                f"Proposed immediate cleanup: {prev['count']} unpinned clip(s) ({prev['mb']} MB).\n"
+                f"Permanent mode is recommended to preserve all recordings.",
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                self.policy.setCurrentIndex(max(0, self.policy.findData("permanent")))
+                return
+
+        cfg.audio.create_virtual_devices = self.sw_virt.isChecked()
+        cfg.audio.monitor_self = self.sw_mon.isChecked()
+        cfg.planner.phonetic_fallback = self.sw_phonetic.isChecked()
+        cfg.storage.policy = new_policy
         cfg.storage.cap_mb = int(self.cap.value())
+        cfg.storage.slots_per_text = int(self.slots.value())
         cfg.storage.format = str(self.fmt.currentData())
         cfg.storage.retention_days = int(self.retention.value())
         cfg.ui.pill_opacity = self.opacity.value() / 100.0
@@ -987,10 +1266,10 @@ class AboutPage(Page):
 
         how = Card("How it works")
         for line in (
-            "<b>Listen.</b> It hears what comes out of your speakers, finds every word with a speech recogniser, and files each word and each tightly-joined phrase as a tiny audio clip.",
-            "<b>Chain-lock.</b> Words that bleed into each other (“gonna”, “wanna”) stay glued together so they never sound chopped.",
-            "<b>Stitch.</b> When you type, it picks the best clip for every word, plus fades and gaps, in the voice mode you chose.",
-            "<b>Speak.</b> The result goes out of a virtual microphone. While it talks, it stops listening, so it never learns from itself.",
+            "<b>Listen & Instant Echo.</b> It hears what comes out of your speakers, immediately saves a trimmed <code>latest_clip.wav</code> (ready for instant <b>Echo last clip</b>), and indexes every word with a speech recogniser.",
+            "<b>Chain-lock & Multi-Tier Fallback.</b> Words that bleed into each other stay glued together; missing words can be reconstructed from subword slices, syllables, or closest recorded sounds.",
+            "<b>Smart Acoustic Stitch.</b> When you type, it picks the best-matching variant for every word (matching pitch, timbre, loudness, pacing, and seam cleanliness) with adaptive phoneme-aware joins.",
+            "<b>Speak Safely.</b> The result goes out of a virtual microphone while listening is muted for the full playback + loopback drain window so it never learns from itself.",
         ):
             lb = label(line, "", True)
             lb.setTextFormat(Qt.TextFormat.RichText)
@@ -1009,7 +1288,7 @@ class AboutPage(Page):
         b2 = QPushButton("Report an issue")
         b2.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(REPO_URL + "/issues")))
         lay.addLayout(row(b, b2, 1))
-        hk = label(f"Quick-type hotkey: {pretty_hotkey(ctx.cfg.ui.pill_hotkey)}  (X11 / Windows)  ·  Wayland: bind  mimic5 quick  to a key", "hint")
+        hk = label(f"Quick-type hotkey: {pretty_hotkey(ctx.cfg.ui.pill_hotkey)}  ·  Echo shortcut: Ctrl+E  ·  Wayland: bind `mimic5 quick` & `mimic5 echo`", "hint")
         lay.addWidget(hk)
         lay.addStretch(1)
 

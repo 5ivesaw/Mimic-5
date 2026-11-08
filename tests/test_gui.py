@@ -196,7 +196,7 @@ def test_orb_and_meter_paint(qapp):
     meter.resize(300, 18)
     meter.set_db(-20.0, -50.0)
     assert not meter.grab().isNull()
-    for kind in ("pin", "send", "close", "gear", "stop"):
+    for kind in ("pin", "send", "echo", "close", "gear", "stop"):
         assert not IconButton(kind).grab().isNull()
     assert not Switch(True).grab().isNull()
 

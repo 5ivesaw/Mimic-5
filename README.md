@@ -366,3 +366,101 @@ Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
 <br>
 <sub>Mimic-5 · made out of other people's words</sub>
 </div>
+
+## v0.1.1 — Keep recorded voices across sessions (permanent-library mode)
+
+Mimic-5 now **keeps every distinct saved clip by default**. This fixes two
+unexpected ways words could disappear even with `retention_days = 0`:
+previously, the 200 MB cap automatically evicted clips, and collecting a sixth
+variant of the same word could replace an older recording. In v0.1.1 both
+limits are **disabled by default**:
+
+```toml
+[storage]
+cap_mb = 0           # unlimited; never evict for space
+slots_per_text = 0   # never replace existing variants
+retention_days = 0   # never expire by age
+format = "pcm16k"    # preserve word audio quality
+backup_interval_minutes = 60
+backup_keep = 3      # rotate backup archives, not your saved clips
+```
+
+`0` means unlimited for the first three options. Existing installations
+keep their old config until you migrate it, so **run
+`scripts/upgrade_existing_install.sh` after extracting the new archive**. The
+upgrader makes a full pre-upgrade copy of your existing profiles and
+configuration in `~/Documents/Mimic-5-Backups/` before modifying the installed
+program; it leaves your existing word bank and external Vosk model intact.
+
+All recordings continue to live under
+`~/.local/share/mimic5/profiles/<profile>/` on Linux, not inside the installed
+Python package, so updating the app does not replace the database. New clips
+are stored as 16 kHz PCM; old compressed clips remain readable.
+
+**Automatic snapshots:** while the engine runs, it periodically writes a
+consistent `.tar.gz` snapshot of `clips.db` plus its audio segments under
+`~/.local/share/mimic5/backups/<profile>/`. The first snapshot happens after
+approximately one minute; subsequent ones are hourly by default. You can also
+click **Setup → Back up saved voices now** or, after closing the GUI, run:
+
+```bash
+mimic5 bank backup "$HOME/Documents/Mimic-5-Backups"
+```
+
+To recover from a backup, **quit Mimic-5 first** and extract the archive into
+a new folder to inspect it. The archive contains `clips.db` and `audio/`;
+restore these as a pair into the correct profile directory after making a copy
+of any current profile. Do not merge mismatched audio segments and databases.
+
+**Important limitations:** unlimited retention requires real disk space;
+recording will stop accepting new clips when less than 64 MB of space remains,
+rather than deleting existing clips. A failing/erased drive can still destroy
+local recordings, so copy a backup archive to a separate drive as well. The
+user can still intentionally delete clips, clear the bank or forget a voice.
+Keep consented voice recordings private and obtain permission to retain/reuse
+recognizable voice samples.
+
+## v0.1.1 — Playback, recognition and safer reconstruction defaults
+
+- Mimic mode now stays within one speaker by default; substitutes and silent
+  missing-word skips are disabled by default.
+- Audio self-monitoring is on by default, so both local headphones and the
+  virtual microphone receive the same generated voice when configured
+  correctly. The Linux backend now checks for its *specific* loopback rather
+  than silently treating unrelated loopbacks as a reason to skip monitoring.
+- The ASR resolver can reuse the Vosk L-Graph model already downloaded for
+  VoxSplice when the user has not selected another model. No extra Vosk
+  download is required for that configuration.
+- For existing installations, the upgrade script persists these settings in
+  `~/.config/mimic5/config.toml`; rebuilding the app alone won't reset them.
+
+This release improves retention and configuration; it does **not** prove that
+recognition or slicing is accurate on noisy game chats. Validate individual
+clips using authorized reference recordings before trusting synthesized speech.
+
+## v0.1.2 — Instant Voice-Only Echo (`latest_clip.wav`), Faster Transcription, Live UI, High-Contrast Theme & Smooth Splicing
+
+- **Instant Echo (`latest_clip.wav`) without waiting for Vosk:** As soon as VAD detects that a speaker finished talking, Mimic-5 immediately strips leading/trailing silence, compacts dead internal pauses (>140 ms) down to short natural breaths, filters out rumble, and saves a clean voice-only `latest_clip.wav` **before** Vosk transcription runs. Trigger it anytime via the **Echo last clip** button (Sidebar, Home, Say, Quick-Type Pill, Tray), `Ctrl+E`, or `mimic5 echo` (`echo` UDP command).
+- **Faster Transcription & Live Bank Updates:** Snappier VAD hang time (`280 ms` vs `420 ms`), persistent Kaldi recognizer reuse with silence pre-trimming in `VoskASR`, immediate SQLite commits on every learned utterance, and live real-time refreshes on the **Bank**, **Home**, **Say**, and **Pill** views without losing table selection or scroll position.
+- **Multi-Dimensional Acoustic Variant Matching:** When multiple variants of a word exist in your permanent bank (e.g., `"hey"` + several `"there"` clips), the Viterbi planner now evaluates up to 24 candidates per span and scores join compatibility across **pitch (F0) contour**, **vocal effort / loudness (RMS dB)**, **spectral timbre / centroid**, **speaking rate / syllable duration**, **same-utterance acoustic room match**, and **seam cleanliness**.
+- **Anti-Cutoff Syllable Smoothing & Phase-Locked Crossfades:** Word clips use raised-cosine onsets, natural exponential/cosine syllable release tails (`smooth_word_edges`), pitch-period phase-aligned equal-power crossfades (`phase_aligned_crossfade`), and speech-presence clarity polish (`polish_speech`) so cut words never stop dead or click in fast gaming situations.
+- **Full-Duration Self-Broadcast Guard:** Playback holds half-duplex muting across the entire physical duration of the audio buffer plus a 280 ms PipeWire/PulseAudio loopback drain cooldown, drains capture pipes while muted, and rejects any delayed acoustic echo matching recent broadcasts.
+- **High-Contrast Readable Theme:** Redesigned Dark and Light palettes and QSS styling with high-contrast slate surfaces, visible borders, and crisp typography so every control, table, hint, and input is effortless to read.
+
+## v0.1.3 — Selective Engineering Merge: Permanent Library Integrity, Multi-Tier Phonetic Fallback, Adaptive Splicing & Instant Echo
+
+Mimic-5 v0.1.3 merges and improves the strongest features from both independent v0.1.2 implementations:
+
+1. **Zero-Data-Loss Permanent Voice Bank & Optional Managed Mode (`store.py`, `upgrade_existing_install.sh`)**:
+   - **Permanent mode is the default** (`storage.policy = "permanent"`, `cap_mb = 0`, `slots_per_text = 0`, `retention_days = 0`, `format = "pcm16k"`).
+   - Old `mulaw12k` clips remain decodable in-place alongside new `pcm16k` recordings without destructive conversion.
+   - Database rows whose audio segments are temporarily missing are preserved (`unavailable_clips`) rather than deleted, and can be relinked/recovered via `mimic5 bank repair` or the **Repair missing audio** button in the GUI.
+   - `migrate_library()` creates a WAL-consistent SQLite backup before touching the database, verifies post-migration row counts and sample clip decoding, and automatically rolls back on any failure.
+   - **Optional Managed Storage Mode** with dry-run deletion preview (`mimic5 bank preview-cleanup` / **Setup → Preview proposed deletions**) and explicit confirmation before enabling automatic cleanup.
+   - **Session & Backup Management:** Inspect or delete individual capture sessions (`mimic5 bank sessions` / `delete-session` or **Bank → Capture Sessions**), verify backups (`mimic5 bank verify-backup`), and restore backups safely (`mimic5 bank restore`).
+2. **6-Tier Missing-Word Fallback & Adaptive Phoneme-Aware Splicing (`lexicon.py`, `planner.py`, `synth.py`, `dsp.py`)**:
+   - Reconstructs missing words in priority order: (1) Exact word/phrase, (2) Contraction/homophone (`exact_equivalents`), (3) Zero-crossing subword slice from a longer recorded word (`subword_sources` + `extract_subword_slice`), (4) Compound syllable split (`syllable_decomposition`), (5) Phoneme-skeleton match (`phoneme_key`), (6) Closest recorded sound (`closest_recorded_sound`), with explicit `wanted ≈ played` reporting and an **Accurate vs Approximate** toggle.
+   - Combines 4D acoustic-bucket candidate pruning (`_prune`) with 7D acoustic/prosodic join scoring and consonant-preserving joins (`is_consonant_edge` + single equal-power `phase_aligned_crossfade` + `smooth_word_edges` + `polish_speech`).
+3. **Instant `latest_clip.wav` Echo, L-Graph Reuse & Stage Latency Diagnostics (`engine.py`, `asr.py`, `audio.py`)**:
+   - Saves trimmed `latest_clip.wav` atomically before Vosk transcription starts, reuses your existing `~/.local/share/voxsplice/models/vosk-lgraph-en/vosk-model-en-us-0.22-lgraph` model first with a persistent `KaldiRecognizer`, blocks self-capture of `mimic5_source`/`mimic5_mic`, prevents duplicate `module-loopback` instances, and exposes per-stage latency diagnostics (`echo_ready_ms`, `asr_ms`, `align_slice_ms`, `db_commit_ms`, `ui_refresh_ms`).
+   - Detailed migration and rollback guide: **[docs/migration-and-rollback.md](docs/migration-and-rollback.md)** · Full changelog: **[CHANGELOG.md](CHANGELOG.md)**.

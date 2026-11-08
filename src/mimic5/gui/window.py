@@ -44,10 +44,10 @@ class MainWindow(QMainWindow):
         # --- sidebar -------------------------------------------------------------------------
         side = QFrame()
         side.setObjectName("sidebar")
-        side.setFixedWidth(224)
+        side.setFixedWidth(232)
         sl = QVBoxLayout(side)
         sl.setContentsMargins(16, 20, 16, 16)
-        sl.setSpacing(4)
+        sl.setSpacing(6)
         brand = QHBoxLayout()
         brand.setSpacing(10)
         self.orb = Orb(38)
@@ -56,7 +56,7 @@ class MainWindow(QMainWindow):
         name.setObjectName("h2")
         brand.addWidget(name, 1)
         sl.addLayout(brand)
-        sl.addSpacing(18)
+        sl.addSpacing(16)
 
         self.nav_group = QButtonGroup(self)
         self.nav_group.setExclusive(True)
@@ -76,6 +76,8 @@ class MainWindow(QMainWindow):
 
             page = cls(ctx)
             holder = QWidget()
+            holder.setObjectName("pageHolder")
+            holder.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
             hl = QVBoxLayout(holder)
             hl.setContentsMargins(34, 30, 34, 30)
             hl.addWidget(page)
@@ -87,6 +89,12 @@ class MainWindow(QMainWindow):
             self.pages[key] = page
 
         sl.addStretch(1)
+        self.echo_btn = QPushButton("Echo last clip  (Ctrl+E)")
+        self.echo_btn.setObjectName("echo")
+        self.echo_btn.setToolTip("Immediately replay the most recently heard speech segment (latest_clip.wav) without waiting for transcription")
+        self.echo_btn.clicked.connect(lambda: ctx.bridge.echo_async())
+        sl.addWidget(self.echo_btn)
+
         self.pill_btn = QPushButton(f"Quick type   {pretty_hotkey(ctx.cfg.ui.pill_hotkey)}")
         self.pill_btn.setObjectName("primary")
         self.pill_btn.setToolTip("Show or hide the round quick-type pill")
@@ -101,6 +109,7 @@ class MainWindow(QMainWindow):
         outer.addWidget(self.stack, 1)
 
         QShortcut(QKeySequence("Ctrl+Q"), self, activated=self.quit_requested.emit)
+        QShortcut(QKeySequence("Ctrl+E"), self, activated=lambda: ctx.bridge.echo_async())
         for n, (key, _t, _c) in enumerate(PAGES, start=1):
             QShortcut(QKeySequence(f"Ctrl+{n}"), self, activated=lambda k=key: self.goto(k))
         self.goto("home")
@@ -129,6 +138,10 @@ class MainWindow(QMainWindow):
             self.orb.set_state("speaking" if d.get("on") else "listening")
         elif kind == "learned":
             self.orb.flash()
+        elif kind == "latest_clip":
+            secs = float(d.get("seconds", 0.0))
+            if secs > 0:
+                self.echo_btn.setText(f"Echo last clip ({secs:.1f}s)")
         for page in self.pages.values():
             try:
                 page.on_event(kind, d)

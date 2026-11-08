@@ -2,7 +2,7 @@
 
 The engine reports what happens through ``subscribe`` callbacks that run on its own threads. Touching
 widgets from there would crash, so every event is re-emitted as a Qt signal; Qt queues it and delivers
-it on the GUI thread. Commands that must not block the window (``say``, model downloads) run on a
+it on the GUI thread. Commands that must not block the window (``say``, ``echo``, model downloads) run on a
 short-lived worker thread and report back the same way.
 """
 
@@ -18,7 +18,7 @@ from mimic5.engine import Engine
 
 
 class EngineBridge(QObject):
-    event = Signal(str, object)  # (kind, payload dict): status level heard learned said speaking mode speaker error puppet
+    event = Signal(str, object)  # (kind, payload dict): status level heard latest_clip learned said echoed speaking mode speaker error puppet
     ui_command = Signal(str, str)  # (command, argument): pill show|hide|toggle, show, quit ... from the tray, hotkey, UDP
     task_done = Signal(str, object)  # (task name, result dict): finished background jobs (model download, doctor, ...)
 
@@ -54,6 +54,19 @@ class EngineBridge(QObject):
                 self.event.emit("error", {"where": "say", "message": str(exc)})
 
         threading.Thread(target=work, name="mimic5-say", daemon=True).start()
+
+    def echo_async(self) -> None:
+        """Replay ``latest_clip.wav`` off the GUI thread."""
+
+        def work() -> None:
+            try:
+                rep = self.engine.echo_last_clip()
+                if not rep.get("ok"):
+                    self.event.emit("error", {"where": "echo", "message": rep.get("error", "No clip yet")})
+            except Exception as exc:
+                self.event.emit("error", {"where": "echo", "message": str(exc)})
+
+        threading.Thread(target=work, name="mimic5-echo", daemon=True).start()
 
     def run_task(self, name: str, fn: Callable[[], Any]) -> None:
         """Run ``fn`` on a worker thread; the result (or error) arrives as ``task_done(name, {...})``."""

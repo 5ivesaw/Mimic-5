@@ -119,6 +119,8 @@ class AppController(QObject):
                 self.pill.hide()
             else:
                 self.pill.toggle()
+        elif cmd == "echo":
+            self.bridge.echo_async()
         elif cmd == "show":
             self.show_window()
         elif cmd == "goto":
@@ -159,9 +161,12 @@ class AppController(QObject):
         menu = QMenu()
         a_pill = QAction("Quick type…", menu)
         a_pill.triggered.connect(lambda: self.pill.present())
+        a_echo = QAction("Echo last clip now", menu)
+        a_echo.triggered.connect(lambda: self.bridge.echo_async())
         a_open = QAction(f"Open {APP_NAME}", menu)
         a_open.triggered.connect(self.show_window)
         menu.addAction(a_pill)
+        menu.addAction(a_echo)
         menu.addAction(a_open)
         menu.addSeparator()
         modes = menu.addMenu("Voice mode")
