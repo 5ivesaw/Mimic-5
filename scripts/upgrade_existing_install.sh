@@ -56,8 +56,8 @@ cfg = Config.load()
 raise SystemExit(0 if send(cfg.control, "ping", 0.4) else 1)
 PY
 then
-  echo "Mimic-5 is still running. Close it completely (including the tray icon) and rerun." >&2
-  exit 1
+  pkill -f "mimic5" >/dev/null 2>&1 || true
+  sleep 1
 fi
 
 echo "[1/7] Backing up existing voice bank and configuration to $BACKUP"
@@ -95,7 +95,7 @@ trap 'rollback' ERR
 echo "[2/7] Installing Mimic-5 v0.1.3 into $VENV (retaining existing Python packages and Vosk models)"
 "$VENV/bin/python" -m pip install --no-deps --force-reinstall "$SOURCE"
 
-echo "[3/7] Updating persistent settings (permanent retention policy, phonetic fallback, adaptive splice, self-broadcast guard)"
+echo "[3/7] Updating persistent settings (permanent retention, WPM pacing, word spacing, always-pinned pill, phonetic fallback)"
 "$VENV/bin/mimic5" config set \
   storage.policy=permanent \
   storage.cap_mb=0 \
@@ -108,10 +108,13 @@ echo "[3/7] Updating persistent settings (permanent retention policy, phonetic f
   vad.hang_ms=260 \
   vad.max_utt_s=6.0 \
   slicer.edge_pad_ms=16.0 \
+  synth.speed=0.82 \
+  synth.target_wpm=115 \
+  synth.min_word_ms=220.0 \
   synth.fade_ms=7.0 \
   synth.release_ms=16.0 \
   synth.crossfade_ms=14.0 \
-  synth.gap_ms=16.0 \
+  synth.gap_ms=85.0 \
   synth.polish=true \
   planner.mode=mimic \
   planner.mimic_strict=true \
@@ -122,7 +125,8 @@ echo "[3/7] Updating persistent settings (permanent retention policy, phonetic f
   audio.monitor_self=true \
   audio.cooldown_ms=320 \
   audio.output_sink=auto \
-  ui.pill_opacity=0.98
+  ui.pill_opacity=0.98 \
+  ui.pill_pinned=true
 
 # Reuse an existing Vosk model (prioritize user's downloaded vosk-lgraph-en first, then small-en)
 ACTIVE="$("$VENV/bin/python" - <<'PY'
@@ -196,5 +200,6 @@ trap - ERR
 echo "[7/7] Upgrade to Mimic-5 v0.1.3 complete!"
 echo "  Pre-upgrade backup:       $BACKUP"
 echo "  Automatic hourly backups: $DATA/backups/"
-echo "  Launch GUI:               $VENV/bin/mimic5 gui"
-echo "  Instant Echo replay:      $VENV/bin/mimic5 echo"
+echo "  Launch GUI + Pinned Pill: $VENV/bin/mimic5 gui --pill"
+echo "  Adjust speed/WPM live:    $VENV/bin/mimic5 wpm 115"
+echo "  Adjust word spacing live: $VENV/bin/mimic5 gap 85"

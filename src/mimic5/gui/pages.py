@@ -383,6 +383,26 @@ class SayPage(Page):
         self.btn_speak.clicked.connect(self.speak)
         card.body.addLayout(row(label("Mode", "muted"), self.mode, label("Voice", "muted"), self.voice, 1, self.btn_stop, self.btn_echo, self.btn_file, self.btn_speak))
 
+        # --- Speed / WPM and Word Spacing Sliders --------------------------------------------
+        self.speed_lbl = label("", "muted")
+        self.speed_lbl.setMinimumWidth(165)
+        self.speed_slider = QSlider(Qt.Orientation.Horizontal)
+        self.speed_slider.setRange(45, 150)
+        self.speed_slider.setToolTip("Pitch-preserving WSOLA speech speed & WPM (slows down fast-talking clips without changing voice pitch)")
+        self.speed_slider.setValue(int(round(float(ctx.cfg.synth.speed) * 100)))
+        self.speed_slider.valueChanged.connect(self._on_speed_slider)
+
+        self.space_lbl = label("", "muted")
+        self.space_lbl.setMinimumWidth(135)
+        self.space_slider = QSlider(Qt.Orientation.Horizontal)
+        self.space_slider.setRange(0, 350)
+        self.space_slider.setSingleStep(5)
+        self.space_slider.setToolTip("Extra space (pause in ms) added between every stitched word")
+        self.space_slider.setValue(int(round(float(ctx.cfg.synth.gap_ms))))
+        self.space_slider.valueChanged.connect(self._on_space_slider)
+        card.body.addLayout(row(self.speed_lbl, self.speed_slider, self.space_lbl, self.space_slider))
+        self._update_pacing_labels()
+
         self.sw_approx = Switch(ctx.cfg.planner.phonetic_fallback, ctx.theme)
         self.sw_approx.toggled.connect(self._approx_toggled)
         self.sw_strict = Switch(ctx.cfg.planner.mimic_strict, ctx.theme)
@@ -422,6 +442,10 @@ class SayPage(Page):
         self._preview_timer.setSingleShot(True)
         self._preview_timer.setInterval(120)
         self._preview_timer.timeout.connect(self._preview)
+        self._save_pacing_timer = QTimer(self)
+        self._save_pacing_timer.setSingleShot(True)
+        self._save_pacing_timer.setInterval(350)
+        self._save_pacing_timer.timeout.connect(lambda: self.ctx.cfg.save())
         self.refresh()
 
     def apply_theme(self, theme: str) -> None:
@@ -431,6 +455,27 @@ class SayPage(Page):
         self.sw_strict.update()
 
     # -- helpers ------------------------------------------------------------------------------
+    def _update_pacing_labels(self) -> None:
+        spd = max(0.40, min(1.60, float(self.ctx.cfg.synth.speed)))
+        wpm = int(round(135 * spd))
+        gap = int(round(float(self.ctx.cfg.synth.gap_ms)))
+        self.speed_lbl.setText(f"Speed: {int(round(spd * 100))}% (~{wpm} WPM)")
+        self.space_lbl.setText(f"Word space: {gap} ms")
+
+    def _on_speed_slider(self, val: int) -> None:
+        spd = round(val / 100.0, 2)
+        self.ctx.cfg.synth.speed = spd
+        self.ctx.cfg.synth.target_wpm = int(round(135 * spd))
+        self._update_pacing_labels()
+        self._save_pacing_timer.start()
+        self.ctx.engine.emit("pacing", speed=spd, target_wpm=self.ctx.cfg.synth.target_wpm, gap_ms=self.ctx.cfg.synth.gap_ms)
+
+    def _on_space_slider(self, val: int) -> None:
+        self.ctx.cfg.synth.gap_ms = float(val)
+        self._update_pacing_labels()
+        self._save_pacing_timer.start()
+        self.ctx.engine.emit("pacing", speed=self.ctx.cfg.synth.speed, target_wpm=self.ctx.cfg.synth.target_wpm, gap_ms=self.ctx.cfg.synth.gap_ms)
+
     def _mode_key(self) -> str:
         return str(self.mode.currentData() or "natural")
 
@@ -464,6 +509,13 @@ class SayPage(Page):
         if i >= 0:
             self.mode.setCurrentIndex(i)
         self.mode.blockSignals(False)
+        self.speed_slider.blockSignals(True)
+        self.space_slider.blockSignals(True)
+        self.speed_slider.setValue(int(round(float(eng.cfg.synth.speed) * 100)))
+        self.space_slider.setValue(int(round(float(eng.cfg.synth.gap_ms))))
+        self.speed_slider.blockSignals(False)
+        self.space_slider.blockSignals(False)
+        self._update_pacing_labels()
         self.sw_approx.blockSignals(True)
         self.sw_approx.setChecked(bool(eng.cfg.planner.phonetic_fallback))
         self.sw_approx.blockSignals(False)
@@ -549,7 +601,7 @@ class SayPage(Page):
             secs = float(d.get("seconds", 0.0))
             if secs > 0:
                 self.btn_echo.setText(f"Echo last clip ({secs:.1f}s)")
-        elif kind == "mode":
+        elif kind in ("mode", "pacing"):
             self.refresh()
         elif kind == "learned":
             self.refresh()
@@ -1039,13 +1091,33 @@ class SetupPage(Page):
         sto.body.addWidget(self.backup_status)
         lay.addWidget(sto)
 
-        # --- missing words & voice matching --------------------------------------------------
-        fallback = Card("Missing words & voice matching", "Choose between strict exact-only output or closest-sounding subword/syllable/phonetic approximation.")
+        # --- missing words & voice pacing ----------------------------------------------------
+        fallback = Card("Speech pacing, word spacing & missing words", "Control WPM / speed, spacing between stitched words, and closest-sound fallback.")
+        self.speed_spin = QSpinBox()
+        self.speed_spin.setRange(45, 150)
+        self.speed_spin.setSuffix(" % speed")
+        self.speed_spin.setValue(int(round(float(cfg.synth.speed) * 100)))
+        self.wpm_spin = QSpinBox()
+        self.wpm_spin.setRange(0, 240)
+        self.wpm_spin.setSpecialValueText("Off")
+        self.wpm_spin.setSuffix(" WPM")
+        self.wpm_spin.setValue(int(cfg.synth.target_wpm))
+        self.space_spin = QSpinBox()
+        self.space_spin.setRange(0, 400)
+        self.space_spin.setSingleStep(5)
+        self.space_spin.setSuffix(" ms space")
+        self.space_spin.setValue(int(round(float(cfg.synth.gap_ms))))
+        fallback.body.addLayout(row(
+            label("Playback speed", "muted"), self.speed_spin,
+            label("Target WPM", "muted"), self.wpm_spin,
+            label("Space between words", "muted"), self.space_spin,
+            1,
+        ))
         self.sw_phonetic = Switch(cfg.planner.phonetic_fallback, ctx.theme)
         fallback.body.addLayout(row(self.sw_phonetic, label("Approximate missing words (subword slice -> syllable -> phoneme -> closest recorded sound)", "", True), 1))
         fallback.body.addWidget(label(
-            "Exact phrases and words always take priority. Approximations appear as requested ≈ played in the Say results. "
-            "Turn this off for strict Accurate mode (never substitutes approximate sounds).",
+            "Pitch-preserving WSOLA time-stretching slows down fast-talking clips without lowering voice pitch, "
+            "and 'Space between words' inserts a clean pause between stitched words so they never blur together.",
             "hint",
             True,
         ))
@@ -1096,6 +1168,9 @@ class SetupPage(Page):
         hint = eng.backend.virtual_mic_hint() or "Audio backend: " + eng.backend.name
         notes = " ".join(eng.notes)
         self.mic_hint.setText(hint + (f"  {notes}" if notes else ""))
+        self.speed_spin.setValue(int(round(float(self.ctx.cfg.synth.speed) * 100)))
+        self.wpm_spin.setValue(int(self.ctx.cfg.synth.target_wpm))
+        self.space_spin.setValue(int(round(float(self.ctx.cfg.synth.gap_ms))))
         have = {p.name for root in model_roots() for p in root.glob("*") if p.is_dir() and any(p.iterdir())}
         for key, (_lab, btn) in self.model_rows.items():
             installed = MODEL_REGISTRY[key]["folder"] in have
@@ -1216,6 +1291,9 @@ class SetupPage(Page):
 
         cfg.audio.create_virtual_devices = self.sw_virt.isChecked()
         cfg.audio.monitor_self = self.sw_mon.isChecked()
+        cfg.synth.speed = round(self.speed_spin.value() / 100.0, 2)
+        cfg.synth.target_wpm = int(self.wpm_spin.value())
+        cfg.synth.gap_ms = float(self.space_spin.value())
         cfg.planner.phonetic_fallback = self.sw_phonetic.isChecked()
         cfg.storage.policy = new_policy
         cfg.storage.cap_mb = int(self.cap.value())
@@ -1235,6 +1313,7 @@ class SetupPage(Page):
         self.save_msg.style().unpolish(self.save_msg)
         self.save_msg.style().polish(self.save_msg)
         self.save_msg.setText(msg)
+        self.ctx.engine.emit("pacing", speed=cfg.synth.speed, target_wpm=cfg.synth.target_wpm, gap_ms=cfg.synth.gap_ms)
         self.ctx.apply_settings()
 
 
@@ -1268,7 +1347,7 @@ class AboutPage(Page):
         for line in (
             "<b>Listen & Instant Echo.</b> It hears what comes out of your speakers, immediately saves a trimmed <code>latest_clip.wav</code> (ready for instant <b>Echo last clip</b>), and indexes every word with a speech recogniser.",
             "<b>Chain-lock & Multi-Tier Fallback.</b> Words that bleed into each other stay glued together; missing words can be reconstructed from subword slices, syllables, or closest recorded sounds.",
-            "<b>Smart Acoustic Stitch.</b> When you type, it picks the best-matching variant for every word (matching pitch, timbre, loudness, pacing, and seam cleanliness) with adaptive phoneme-aware joins.",
+            "<b>Smart Pacing & Word Spacing.</b> Pitch-preserving WSOLA time-stretching slows down fast-talking clips to your chosen Speed / WPM without changing voice pitch, while the Word Space slider adds clean breathing room between stitched words.",
             "<b>Speak Safely.</b> The result goes out of a virtual microphone while listening is muted for the full playback + loopback drain window so it never learns from itself.",
         ):
             lb = label(line, "", True)

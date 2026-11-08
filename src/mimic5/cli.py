@@ -4,6 +4,9 @@
     mimic5 daemon                run headless: listen, learn, and wait for commands
     mimic5 say "hello human"     speak through the running daemon / GUI
     mimic5 echo                  immediately replay the last heard voice segment (latest_clip.wav)
+    mimic5 speed 0.80            set playback speed multiplier (0.40..1.60, pitch-preserving WSOLA)
+    mimic5 wpm 115               set target speaking rate in words per minute (50..240)
+    mimic5 gap 85                set space between stitched words in milliseconds (0..400)
     mimic5 quick                 toggle the quick-type pill (bind this to a key on Wayland)
     mimic5 render "hi" -o a.wav  stitch offline from the clip bank into a WAV file
     mimic5 doctor                check that audio, models and the GUI toolkit are ready
@@ -180,6 +183,32 @@ def cmd_echo(args: argparse.Namespace) -> int:
         return 1
     print(f"echoed {rep.get('duration', 0):.2f} s ({rep.get('ms', 0)} ms) <- {rep.get('path', 'latest_clip.wav')}")
     return 0
+
+
+def cmd_pacing(cmd_name: str):
+    def run(args: argparse.Namespace) -> int:
+        cfg = _load_cfg(args)
+        val_str = str(args.value)
+        val = float(val_str)
+        if cmd_name == "speed":
+            if val > 3.0:
+                val = val / 100.0
+            val = max(0.40, min(1.60, val))
+            cfg.synth.speed = round(val, 2)
+            cfg.synth.target_wpm = int(round(135 * val))
+        elif cmd_name == "wpm":
+            wpm = max(50, min(240, int(val)))
+            cfg.synth.target_wpm = wpm
+            cfg.synth.speed = round(max(0.40, min(1.60, wpm / 135.0)), 2)
+        elif cmd_name == "gap":
+            cfg.synth.gap_ms = round(max(0.0, min(400.0, val)), 1)
+        cfg.save()
+        rep = _ask(cfg, {"cmd": cmd_name, "arg": val_str}, timeout=0.6)
+        live = " (applied live to running app)" if (rep and rep.get("ok")) else " (saved to config.toml)"
+        print(f"speed={cfg.synth.speed:.2f}x (~{cfg.synth.target_wpm} WPM), word_space={cfg.synth.gap_ms:.0f} ms{live}")
+        return 0
+
+    return run
 
 
 def cmd_render(args: argparse.Namespace) -> int:
@@ -694,6 +723,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     add("echo", cmd_echo, "immediately replay the last heard voice clip (latest_clip.wav, no ASR wait)")
     add("repeat", cmd_echo, "alias for `mimic5 echo`: replay the last heard voice clip immediately")
+
+    s = add("speed", cmd_pacing("speed"), "set speech speed multiplier (0.40..1.60 or 45..150%, pitch-preserving WSOLA)")
+    s.add_argument("value", type=float, help="speed multiplier (e.g. 0.80 or 80)")
+
+    s = add("wpm", cmd_pacing("wpm"), "set target speaking rate in words per minute (50..240 WPM)")
+    s.add_argument("value", type=float, help="target WPM (e.g. 115)")
+
+    s = add("gap", cmd_pacing("gap"), "set space between stitched words in milliseconds (0..400 ms)")
+    s.add_argument("value", type=float, help="word spacing in ms (e.g. 85)")
 
     s = add("render", cmd_render, "stitch a sentence offline into a WAV file (no daemon needed)")
     s.add_argument("text", nargs="+")

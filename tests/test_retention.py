@@ -221,3 +221,41 @@ def test_adaptive_consonant_join_and_dsp_smoothing(tmp_path, engine):
         assert rep["ok"] is True and rep["mode"] == "echo"
     finally:
         srv.stop()
+
+
+def test_wsola_time_stretch_and_word_spacing_and_control(tmp_path, engine):
+    """Verify pitch-preserving WSOLA slowdown, anti-rush word floor, stitched word spacing, and live UDP commands."""
+    from mimic5.config import ControlCfg, SynthCfg
+    from mimic5.dsp import pitch_track, time_stretch_wsola
+    from mimic5.synth import render
+
+    # 1. Pitch-preserving WSOLA time-stretch slows down audio without changing pitch
+    src = tone(3200, 145.0, 0.35)
+    slowed = time_stretch_wsola(src, SR, 0.65)
+    sped = time_stretch_wsola(src, SR, 1.35)
+    assert slowed.size > int(src.size * 1.35)
+    assert sped.size < int(src.size * 0.82)
+    f0_orig = pitch_track(src, SR).median_f0(0.0, 10.0)
+    f0_slow = pitch_track(slowed, SR).median_f0(0.0, 10.0)
+    assert abs(f0_orig - f0_slow) < 8.0
+
+    # 2. Word spacing (gap_ms) and speed scaling in render()
+    plan = engine.planner.plan("hello my friend")
+    fast_audio = render(plan, engine.store, SynthCfg(speed=1.25, min_word_ms=0.0, gap_ms=0.0), SR)
+    paced_audio = render(plan, engine.store, SynthCfg(speed=0.75, min_word_ms=240.0, gap_ms=120.0), SR)
+    assert paced_audio.audio.size > int(fast_audio.audio.size * 1.45)
+
+    # 3. UDP control server supports speed, wpm, and gap/space commands
+    srv = ControlServer(engine)
+    srv.cfg.port = 0
+    srv.start()
+    port = srv._sock.getsockname()[1]
+    try:
+        r_spd = send(ControlCfg(port=port), "speed 0.80")
+        assert r_spd["ok"] is True and abs(r_spd["speed"] - 0.80) < 0.02
+        r_wpm = send(ControlCfg(port=port), "wpm 110")
+        assert r_wpm["ok"] is True and r_wpm["target_wpm"] == 110
+        r_gap = send(ControlCfg(port=port), "gap 95")
+        assert r_gap["ok"] is True and abs(r_gap["gap_ms"] - 95.0) < 0.5
+    finally:
+        srv.stop()

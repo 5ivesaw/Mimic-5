@@ -2,8 +2,9 @@
 
 * Enter speaks, Ctrl+E (or the Echo button) immediately replays the last heard clip, Esc clears then hides,
   Up/Down browse what you said before, Tab cycles the voice mode.
-* The pin keeps it on screen after you send (otherwise it hides so your game gets the keyboard back).
-* While you type, a live hint says how many of your words the clip bank can actually say.
+* The pin keeps it on screen after you send, and clicking another app NEVER hides the pill.
+* Includes live **Speed / WPM** and **Word Space (ms)** sliders directly on the pill so you can dial in
+  speech speed and spacing between stitched words on the fly.
 * Drag it anywhere; it remembers where you left it.
 """
 
@@ -12,7 +13,6 @@ from __future__ import annotations
 from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QApplication,
     QFrame,
     QGraphicsDropShadowEffect,
     QHBoxLayout,
@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMenu,
     QPushButton,
+    QSlider,
     QVBoxLayout,
     QWidget,
 )
@@ -42,7 +43,7 @@ from mimic5.gui.logic import (
 from mimic5.gui.theme import palette
 from mimic5.gui.widgets import IconButton, Orb
 
-PILL_W = 580
+PILL_W = 600
 PILL_H = 56
 
 
@@ -76,13 +77,12 @@ class Pill(QWidget):
     hidden = Signal()
 
     def __init__(self, bridge: EngineBridge, cfg: Config, theme: str = "dark", parent: QWidget | None = None):
-        super().__init__(parent)
+        super().__init__(None)  # Independent top-level window so minimizing/unfocusing MainWindow never hides it
         self.bridge = bridge
         self.cfg = cfg
         self.theme = theme
         self.history = History()
         self._drag: QPoint | None = None
-        self._was_active = False
         self._awaiting = False
         self._moved = False
         self._speaking = False
@@ -91,12 +91,19 @@ class Pill(QWidget):
 
         self.setWindowTitle("Mimic-5 quick type")
         self.setObjectName("pill")
-        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)
+        # IMPORTANT: Do NOT use Qt.WindowType.Tool — Linux/Wayland/X11 window managers auto-hide Qt.Tool
+        # windows whenever focus switches to another application (Discord, browser, game)!
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+        )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 10, 18, 20)
-        root.setSpacing(8)
+        root.setSpacing(6)
         root.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
 
         # --- the pill itself -------------------------------------------------------------
@@ -144,12 +151,44 @@ class Pill(QWidget):
         self.echo_btn = IconButton("echo", "Echo last heard voice clip immediately without waiting for transcription (Ctrl+E)", 34, theme)
         row.addWidget(self.echo_btn)
 
-        self.pin_btn = IconButton("pin", "Pin: keep this open after sending", 34, theme)
+        self.pin_btn = IconButton("pin", "Pin: keep this open after sending and on top of other apps", 34, theme)
         self.pin_btn.setChecked(bool(cfg.ui.pill_pinned))
         row.addWidget(self.pin_btn)
         self.send_btn = IconButton("send", "Speak (Enter)", 38, theme)
         row.addWidget(self.send_btn)
         root.addWidget(self.body, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        # --- pacing bar (Speed / WPM + Word Space sliders) -------------------------------
+        self.pacing_box = QFrame()
+        self.pacing_box.setObjectName("toastBox")
+        self.pacing_box.setFixedWidth(PILL_W - 24)
+        pl = QHBoxLayout(self.pacing_box)
+        pl.setContentsMargins(14, 6, 14, 6)
+        pl.setSpacing(10)
+
+        self.speed_lbl = QLabel()
+        self.speed_lbl.setObjectName("toastSub")
+        self.speed_lbl.setMinimumWidth(118)
+        self.speed_slider = QSlider(Qt.Orientation.Horizontal)
+        self.speed_slider.setRange(45, 150)
+        self.speed_slider.setToolTip("Speech speed & WPM (pitch-preserving WSOLA time-stretch: slows fast clips without dropping pitch)")
+        self.speed_slider.setValue(int(round(float(cfg.synth.speed) * 100)))
+
+        self.space_lbl = QLabel()
+        self.space_lbl.setObjectName("toastSub")
+        self.space_lbl.setMinimumWidth(92)
+        self.space_slider = QSlider(Qt.Orientation.Horizontal)
+        self.space_slider.setRange(0, 350)
+        self.space_slider.setSingleStep(5)
+        self.space_slider.setToolTip("Extra space (pause in ms) inserted between stitched words")
+        self.space_slider.setValue(int(round(float(cfg.synth.gap_ms))))
+
+        pl.addWidget(self.speed_lbl)
+        pl.addWidget(self.speed_slider, 1)
+        pl.addWidget(self.space_lbl)
+        pl.addWidget(self.space_slider, 1)
+        root.addWidget(self.pacing_box, 0, Qt.AlignmentFlag.AlignHCenter)
+        self._update_pacing_labels()
 
         # --- toast under the pill --------------------------------------------------------
         self.toast_box = QFrame()
@@ -163,7 +202,7 @@ class Pill(QWidget):
         self.toast_sub.setObjectName("toastSub")
         tl.addWidget(self.toast_main)
         tl.addWidget(self.toast_sub)
-        self.toast_box.setMaximumWidth(PILL_W - 40)
+        self.toast_box.setMaximumWidth(PILL_W - 24)
         self.toast_box.hide()
         root.addWidget(self.toast_box, 0, Qt.AlignmentFlag.AlignHCenter)
 
@@ -178,6 +217,13 @@ class Pill(QWidget):
         self._preview_timer.setSingleShot(True)
         self._preview_timer.setInterval(120)
         self._preview_timer.timeout.connect(self._preview)
+        self._save_pacing_timer = QTimer(self)
+        self._save_pacing_timer.setSingleShot(True)
+        self._save_pacing_timer.setInterval(350)
+        self._save_pacing_timer.timeout.connect(self._save_cfg)
+        self._keep_top_timer = QTimer(self)
+        self._keep_top_timer.setInterval(1200)
+        self._keep_top_timer.timeout.connect(self._keep_pinned_on_top)
 
         self.edit.returnPressed.connect(self.submit)
         self.edit.textEdited.connect(self._on_edited)
@@ -188,6 +234,8 @@ class Pill(QWidget):
         self.echo_btn.clicked.connect(self.echo_last)
         self.send_btn.clicked.connect(self.submit)
         self.pin_btn.toggled.connect(self._on_pin)
+        self.speed_slider.valueChanged.connect(self._on_speed_changed)
+        self.space_slider.valueChanged.connect(self._on_space_changed)
         QShortcut(QKeySequence("Ctrl+M"), self, activated=self._cycle_mode)
         QShortcut(QKeySequence("Ctrl+E"), self, activated=self.echo_last)
 
@@ -195,6 +243,37 @@ class Pill(QWidget):
         self.set_mode_label(cfg.planner.mode)
         self._sync_orb()
         self.apply_theme(theme)
+
+    # ------------------------------------------------------------------ pacing controls
+    def _update_pacing_labels(self) -> None:
+        spd = max(0.40, min(1.60, float(self.cfg.synth.speed)))
+        wpm = int(round(135 * spd))
+        gap = int(round(float(self.cfg.synth.gap_ms)))
+        self.speed_lbl.setText(f"Speed: {int(round(spd * 100))}% (~{wpm} WPM)")
+        self.space_lbl.setText(f"Space: {gap} ms")
+
+    def _on_speed_changed(self, val: int) -> None:
+        spd = round(val / 100.0, 2)
+        self.cfg.synth.speed = spd
+        self.cfg.synth.target_wpm = int(round(135 * spd))
+        self._update_pacing_labels()
+        self._save_pacing_timer.start()
+        self.bridge.engine.emit("pacing", speed=spd, target_wpm=self.cfg.synth.target_wpm, gap_ms=self.cfg.synth.gap_ms)
+
+    def _on_space_changed(self, val: int) -> None:
+        self.cfg.synth.gap_ms = float(val)
+        self._update_pacing_labels()
+        self._save_pacing_timer.start()
+        self.bridge.engine.emit("pacing", speed=self.cfg.synth.speed, target_wpm=self.cfg.synth.target_wpm, gap_ms=self.cfg.synth.gap_ms)
+
+    def sync_pacing_sliders(self) -> None:
+        self.speed_slider.blockSignals(True)
+        self.space_slider.blockSignals(True)
+        self.speed_slider.setValue(int(round(float(self.cfg.synth.speed) * 100)))
+        self.space_slider.setValue(int(round(float(self.cfg.synth.gap_ms))))
+        self.speed_slider.blockSignals(False)
+        self.space_slider.blockSignals(False)
+        self._update_pacing_labels()
 
     # ------------------------------------------------------------------ theme
     def apply_theme(self, theme: str) -> None:
@@ -220,7 +299,16 @@ class Pill(QWidget):
         self._save_cfg()
         if on:
             self._hide_timer.stop()
+            if self.isVisible():
+                self._keep_top_timer.start()
+                self.raise_()
+        else:
+            self._keep_top_timer.stop()
         self.edit.setFocus()
+
+    def _keep_pinned_on_top(self) -> None:
+        if self.isVisible() and self.pinned:
+            self.raise_()
 
     def _save_cfg(self) -> None:
         try:
@@ -247,24 +335,27 @@ class Pill(QWidget):
     def present(self) -> None:
         """Show the pill, focus the text box, ready to type."""
         self._hide_timer.stop()
+        self.sync_pacing_sliders()
         self.adjustSize()
         if not self.isVisible():
             self.place()
-        self._was_active = False
         self.show()
         self.raise_()
         self.activateWindow()
         self.edit.setFocus()
         self.edit.selectAll()
+        if self.pinned:
+            self._keep_top_timer.start()
         self._preview()
 
     def toggle(self) -> None:
-        if self.isVisible() and (self.isActiveWindow() or self.pinned):
+        if self.isVisible():
             self.hide()
         else:
             self.present()
 
     def hideEvent(self, event) -> None:  # noqa: N802
+        self._keep_top_timer.stop()
         if self._moved and not QGuiApplication.platformName().startswith("wayland"):
             self.cfg.ui.pill_x, self.cfg.ui.pill_y = self.x(), self.y()
             self._save_cfg()
@@ -277,16 +368,11 @@ class Pill(QWidget):
         self.hide()
 
     def changeEvent(self, event) -> None:  # noqa: N802
-        if event.type() == QEvent.Type.ActivationChange:
-            if self.isActiveWindow():
-                self._was_active = True
-            elif self._was_active and self.isVisible() and not self.pinned:
-                QTimer.singleShot(220, self._maybe_hide_unfocused)
+        # Never hide the pill when focus switches to another app (Discord, game, browser).
+        # If pinned, gently re-assert top Z-order so it stays visible over other windows.
+        if event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow() and self.isVisible() and self.pinned:
+            QTimer.singleShot(80, self._keep_pinned_on_top)
         super().changeEvent(event)
-
-    def _maybe_hide_unfocused(self) -> None:
-        if self.isVisible() and not self.isActiveWindow() and not self.pinned and QApplication.activePopupWidget() is None:
-            self.hide()
 
     def _escape(self) -> None:
         if self.edit.text():
@@ -442,6 +528,8 @@ class Pill(QWidget):
             self.set_mode_label(str(d.get("mode", "")))
             if self.isVisible():
                 self._preview()
+        elif kind == "pacing":
+            self.sync_pacing_sliders()
         elif kind == "latest_clip":
             secs = float(d.get("seconds", 0.0))
             self.echo_btn.setToolTip(f"Echo last heard voice clip ({secs:.1f}s ready, Ctrl+E)")

@@ -1,20 +1,24 @@
 """The control channel: a tiny UDP protocol on 127.0.0.1 so anything can drive Mimic-5.
 
-``mimic5 say``, ``mimic5 echo``, the quick-type pill, a Stream Deck button, a shell script or a
-game mod all speak the same thing. One datagram = one command; the daemon
-answers with one JSON datagram.
+``mimic5 say``, ``mimic5 echo``, ``mimic5 speed``, ``mimic5 wpm``, ``mimic5 gap``, the quick-type pill,
+a Stream Deck button, a shell script or a game mod all speak the same thing. One datagram = one command;
+the daemon answers with one JSON datagram.
 
 Plain text (easiest, what a game mod should send)::
 
     hello i am really human          -> say that
     say hello there                  -> same, explicit
     echo | repeat                    -> immediately replay the last captured voice segment (latest_clip.wav)
+    speed 0.82 | wpm 115 | gap 80    -> adjust speech speed, target WPM, or word spacing (ms) live
     mode chaos | speaker bob | stats | ping | interrupt | ptt down | ptt up | pill toggle | pause | resume | show | quit
 
 JSON (when you need options)::
 
     {"cmd": "say", "text": "hello", "mode": "mimic", "speaker": "voice 2", "token": "..."}
     {"cmd": "echo"}
+    {"cmd": "speed", "arg": "0.80"}
+    {"cmd": "wpm", "arg": "115"}
+    {"cmd": "gap", "arg": "85"}
 
 The socket is bound to loopback only. Set ``control.token`` in the config if other
 programs on the machine should not be able to make you talk.
@@ -22,19 +26,19 @@ programs on the machine should not be able to make you talk.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 import socket
 import threading
 import time
-from collections.abc import Callable
 
 from mimic5 import __version__
 from mimic5.config import ControlCfg
 from mimic5.engine import Engine
 
 COMMANDS = {
-    "say", "echo", "repeat", "mode", "speaker", "stats", "ping", "ptt",
-    "interrupt", "pill", "pause", "resume", "quit", "bank", "show",
+    "say", "echo", "repeat", "speed", "wpm", "gap", "space", "mode", "speaker", "stats",
+    "ping", "ptt", "interrupt", "pill", "pause", "resume", "quit", "bank", "show",
 }
 Handler = Callable[[dict], dict]
 
@@ -149,6 +153,29 @@ class ControlServer:
             if not self._allow():
                 return {"ok": False, "error": "rate limited"}
             return eng.echo_last_clip()
+        if cmd == "speed":
+            val = float(arg) if arg else float(eng.cfg.synth.speed)
+            if val > 3.0:  # allow passing percentage like 80 for 0.80
+                val = val / 100.0
+            val = max(0.40, min(1.60, val))
+            eng.cfg.synth.speed = round(val, 2)
+            eng.cfg.synth.target_wpm = int(round(135 * val))
+            eng.cfg.save()
+            eng.emit("pacing", speed=eng.cfg.synth.speed, target_wpm=eng.cfg.synth.target_wpm, gap_ms=eng.cfg.synth.gap_ms)
+            return {"ok": True, "speed": eng.cfg.synth.speed, "target_wpm": eng.cfg.synth.target_wpm, "gap_ms": eng.cfg.synth.gap_ms}
+        if cmd == "wpm":
+            wpm = max(50, min(240, int(float(arg)))) if arg else int(eng.cfg.synth.target_wpm)
+            eng.cfg.synth.target_wpm = wpm
+            eng.cfg.synth.speed = round(max(0.40, min(1.60, wpm / 135.0)), 2)
+            eng.cfg.save()
+            eng.emit("pacing", speed=eng.cfg.synth.speed, target_wpm=eng.cfg.synth.target_wpm, gap_ms=eng.cfg.synth.gap_ms)
+            return {"ok": True, "speed": eng.cfg.synth.speed, "target_wpm": eng.cfg.synth.target_wpm, "gap_ms": eng.cfg.synth.gap_ms}
+        if cmd in ("gap", "space"):
+            gap = max(0.0, min(400.0, float(arg))) if arg else float(eng.cfg.synth.gap_ms)
+            eng.cfg.synth.gap_ms = round(gap, 1)
+            eng.cfg.save()
+            eng.emit("pacing", speed=eng.cfg.synth.speed, target_wpm=eng.cfg.synth.target_wpm, gap_ms=eng.cfg.synth.gap_ms)
+            return {"ok": True, "speed": eng.cfg.synth.speed, "target_wpm": eng.cfg.synth.target_wpm, "gap_ms": eng.cfg.synth.gap_ms}
         if cmd == "mode":
             return {"ok": True, "mode": eng.set_mode(arg or str(msg.get("mode", "natural")))}
         if cmd == "speaker":

@@ -8,12 +8,12 @@ suite hermetic.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field, fields, is_dataclass
 import json
 import os
+from pathlib import Path
 import sys
 import tomllib
-from dataclasses import dataclass, field, fields, is_dataclass
-from pathlib import Path
 from typing import Any
 
 from mimic5 import APP_NAME, APP_SLUG
@@ -174,14 +174,25 @@ class SynthCfg:
     target_dbfs: float = -20.0
     max_gain_db: float = 12.0  # never boost a quiet clip more than this (no noise blow-ups)
     min_gain_db: float = -14.0
-    gap_ms: float = 14.0  # crisp natural breathing room between clean separate clips
-    crossfade_ms: float = 12.0  # phase-aligned equal-power crossfade for ragged voiced joins
-    fade_ms: float = 4.0  # gentle onset fade (preserves initial consonants)
-    release_ms: float = 14.0  # smooth syllable tail release so cut words never stop abruptly
+    speed: float = 1.0  # playback speed multiplier (0.40..1.60; < 1.0 slows fast clips via pitch-preserving WSOLA)
+    target_wpm: int = 135  # target speaking rate in WPM (0 = off; expands rushed clips to natural syllable pacing)
+    min_word_ms: float = 210.0  # minimum duration floor per word so fast-talking clips never blur into an inaudible flash
+    gap_ms: float = 65.0  # space in ms between stitched words (0..400 ms)
+    crossfade_ms: float = 12.0  # phase-aligned equal-power crossfade when gap_ms == 0
+    fade_ms: float = 5.0  # gentle onset fade (preserves initial consonants)
+    release_ms: float = 16.0  # smooth syllable tail release so cut words never stop abruptly
     natural_gap_max_ms: float = 220.0
     lead_ms: float = 12.0
     tail_ms: float = 40.0
     polish: bool = True  # DC/rumble removal + subtle presence clarity + soft peak limiter
+
+    @property
+    def word_space_ms(self) -> float:
+        return self.gap_ms
+
+    @word_space_ms.setter
+    def word_space_ms(self, val: float) -> None:
+        self.gap_ms = float(val)
 
 
 @dataclass
@@ -275,6 +286,8 @@ class Config:
                 continue
             names = {f.name: f for f in fields(sec)}
             for key, val in values.items():
+                if section == "synth" and key in ("word_space_ms", "space_ms"):
+                    key = "gap_ms"
                 if key not in names:
                     warnings.append(f"unknown key {section}.{key}")
                     continue
@@ -315,7 +328,7 @@ def _coerce(val: Any, default: Any) -> Any:
     if isinstance(default, int):
         if isinstance(val, bool):
             raise TypeError(val)
-        return int(val)
+        return int(float(val)) if isinstance(val, str) and "." in val else int(val)
     if isinstance(default, float):
         if isinstance(val, bool):
             raise TypeError(val)
@@ -341,6 +354,10 @@ _HELP = {
     ("slicer", "min_gap_ms"): "pauses longer than this are clean cut points",
     ("slicer", "dip_ratio"): "energy dip (vs. neighbours) below which a zero-gap seam is still cleanly cuttable",
     ("slicer", "max_chain"): "most words that may be glued together by coarticulation",
+    ("synth", "speed"): "playback speed multiplier (0.40..1.60; < 1.0 slows fast clips via pitch-preserving WSOLA)",
+    ("synth", "target_wpm"): "target speaking rate in words per minute (0 = off; expands rushed clips to natural pacing)",
+    ("synth", "min_word_ms"): "minimum duration floor in ms per single word so fast-talking clips never sound like a blur",
+    ("synth", "gap_ms"): "space in milliseconds between stitched words (0..400 ms)",
     ("planner", "mode"): "natural | mimic | chaos | low | high | random",
     ("planner", "phonetic_fallback"): "true = approximate missing words from closest recorded speech sounds; false = exact only",
     ("planner", "candidates_per_span"): "variants evaluated per word span for pitch/timbre/loudness matching",

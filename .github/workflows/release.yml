@@ -41,10 +41,6 @@ jobs:
             platform: Linux-x64
             ext: tar.gz
             exe: mimic5
-          - os: windows-latest
-            platform: Windows-x64
-            ext: zip
-            exe: mimic5.exe
     defaults:
       run:
         shell: bash

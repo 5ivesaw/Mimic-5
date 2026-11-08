@@ -257,6 +257,96 @@ def mfcc(x: np.ndarray, sr: int = SR, n_mfcc: int = 13, n_mels: int = 26) -> tup
     return mel @ _dct_matrix(n_mels, n_mfcc).T, erms
 
 
+# --------------------------------------------------------------------------- WSOLA pitch-preserving time stretch
+
+
+def time_stretch_wsola(x: np.ndarray, sr: int, speed: float = 1.0) -> np.ndarray:
+    """Pitch-preserving Waveform Similarity Overlap-Add (WSOLA) time-stretching for speech.
+
+    * ``speed < 1.0`` slows down rushed word clips without lowering voice pitch (F0).
+    * ``speed > 1.0`` speeds up word clips without raising voice pitch.
+    * Preserves initial and final consonant bursts (~18 ms) at 1.0x so plosives never stutter.
+    """
+    x = np.asarray(x, dtype=np.float32)
+    speed = float(np.clip(speed, 0.35, 2.20))
+    if abs(speed - 1.0) < 0.03 or x.size < int(0.055 * sr):
+        return x.copy()
+
+    # Keep short consonant attack/release intact if present so plosives stay crisp
+    guard = min(int(0.016 * sr), x.size // 6)
+    head = x[:guard] if is_consonant_edge(x, sr, "left") else np.zeros(0, np.float32)
+    tail = x[x.size - guard :] if is_consonant_edge(x, sr, "right") else np.zeros(0, np.float32)
+    core = x[head.size : x.size - tail.size]
+
+    win_n = max(64, (int(0.026 * sr) // 2) * 2)  # ~26 ms grain (even)
+    hop_s = win_n // 2  # 50% overlap-add synthesis hop
+    if core.size < win_n + hop_s:
+        core = x
+        head = np.zeros(0, np.float32)
+        tail = np.zeros(0, np.float32)
+        if core.size < win_n:
+            return x.copy()
+
+    target_core_len = max(win_n, int(round(core.size / speed)))
+    win = np.hanning(win_n).astype(np.float32)
+    search_rad = max(4, int(0.0065 * sr))  # +-6.5 ms (~1 glottal period)
+
+    out = np.zeros(target_core_len + win_n, dtype=np.float32)
+    norm = np.zeros(target_core_len + win_n, dtype=np.float32)
+
+    in_pos = 0
+    out_pos = 0
+    out[:win_n] += core[:win_n] * win
+    norm[:win_n] += win
+    prev_in = 0
+
+    n_frames = max(1, (target_core_len - win_n) // hop_s + 1)
+    for k in range(1, n_frames + 1):
+        out_pos = k * hop_s
+        if out_pos + win_n > out.size:
+            break
+        nom_in = int(round(k * hop_s * speed))
+        nom_in = min(max(0, nom_in), max(0, core.size - win_n))
+
+        # Natural continuation from the previous chosen grain
+        nat_pos = prev_in + hop_s
+        best_in = nom_in
+        if 0 <= nat_pos and nat_pos + hop_s <= core.size:
+            ref = core[nat_pos : nat_pos + hop_s].astype(np.float64)
+            ref_e = float(np.linalg.norm(ref))
+            if ref_e > 1e-6:
+                lo = max(0, nom_in - search_rad)
+                hi = min(core.size - win_n, nom_in + search_rad)
+                if hi > lo:
+                    step = max(1, (hi - lo) // 28)
+                    best_corr = -2.0
+                    for cand in range(lo, hi + 1, step):
+                        seg = core[cand : cand + hop_s].astype(np.float64)
+                        c = float(np.dot(ref, seg)) / (ref_e * (float(np.linalg.norm(seg)) + 1e-12))
+                        if c > best_corr:
+                            best_corr = c
+                            best_in = cand
+
+        grain = core[best_in : best_in + win_n]
+        if grain.size < win_n:
+            grain = np.pad(grain, (0, win_n - grain.size))
+        out[out_pos : out_pos + win_n] += grain * win
+        norm[out_pos : out_pos + win_n] += win
+        prev_in = best_in
+
+    valid_len = min(target_core_len, out_pos + win_n)
+    stretched = out[:valid_len] / np.maximum(norm[:valid_len], 1e-4)
+
+    parts = [p for p in (head, stretched.astype(np.float32), tail) if p.size > 0]
+    if len(parts) == 1:
+        return parts[0]
+    xf = min(int(0.003 * sr), guard // 2)
+    acc = parts[0]
+    for p in parts[1:]:
+        acc = crossfade_concat(acc, p, xf) if xf > 4 else np.concatenate([acc, p])
+    return acc.astype(np.float32)
+
+
 # --------------------------------------------------------------------------- shaping & phoneme-aware joining
 
 
@@ -288,7 +378,7 @@ def is_consonant_edge(x: np.ndarray, sr: int, side: str = "left") -> bool:
     seg = x[:n] if side == "left" else x[x.size - n :]
     s = np.signbit(seg)
     zcr = float(np.mean(s[1:] != s[:-1]))
-    # High zero-crossing rate (>0.22 at 48 kHz or >0.30 at 16 kHz) indicates fricative/plosive burst
+    # High zero-crossing rate (>0.20 at 48 kHz or >0.28 at 16 kHz) indicates fricative/plosive burst
     thr = 0.20 if sr >= 32000 else 0.28
     return zcr >= thr
 
@@ -301,7 +391,6 @@ def extract_subword_slice(x: np.ndarray, sr: int, sub_range: tuple[float, float]
     env = envelope(x, sr, 8.0, 4.0, 2)
     s0 = int(np.clip(a_f * x.size, 0, x.size - 1))
     s1 = int(np.clip(b_f * x.size, s0 + 1, x.size))
-    # If cutting inside the word, nudge the internal boundary to the nearest local energy minimum within +-25 ms
     rad_s = 0.025
     if a_f > 0.02 and env.rms.size > 4:
         t_a = s0 / sr
@@ -328,11 +417,7 @@ def smooth_word_edges(
     left_clean: float = 1.0,
     right_clean: float = 1.0,
 ) -> np.ndarray:
-    """Shape a word clip so its start and end never click or stop with an abrupt digital step.
-
-    Preserves crisp initial consonants (short fade-in when ``is_consonant_edge`` is True) while applying a
-    smooth raised-cosine/exponential tail release so cut vowel endings decay naturally.
-    """
+    """Shape a word clip so its start and end never click or stop with an abrupt digital step."""
     if x.size < 16:
         return x.copy()
     y = x.astype(np.float32, copy=True)
@@ -365,12 +450,7 @@ def crossfade_concat(a: np.ndarray, b: np.ndarray, n: int) -> np.ndarray:
 
 
 def phase_aligned_crossfade(a: np.ndarray, b: np.ndarray, n: int, max_shift: int = 0) -> np.ndarray:
-    """Phase-locked single equal-power crossfade between ``a`` and ``b``.
-
-    Searches up to ``max_shift`` samples (about one pitch period) for the offset where
-    ``a``'s tail and ``b``'s head have maximum positive waveform correlation, preventing
-    phase cancellation or hollow dips without pre-fading both sides twice.
-    """
+    """Phase-locked single equal-power crossfade between ``a`` and ``b``."""
     n = int(min(n, a.size // 3, b.size // 3))
     if n <= 0:
         return np.concatenate([a, b])
@@ -443,7 +523,6 @@ def clean_voice_clip(
     if not np.any(active):
         return x.copy()
 
-    # Dilate active frames by ~45 ms on each side so initial consonants and final syllables are preserved
     pad_frames = max(1, int(45.0 / 5.0))
     kernel = np.ones(2 * pad_frames + 1, dtype=int)
     mask = np.convolve(active.astype(int), kernel, mode="same") > 0
@@ -462,7 +541,6 @@ def clean_voice_clip(
         s_samp = nearest_zero_crossing(x, max(0, i * hop), int(0.002 * sr))
         e_samp = nearest_zero_crossing(x, min(x.size, j * hop + env.win), int(0.002 * sr))
         if e_samp > s_samp:
-            # Keep natural short breaths (<220 ms) intact; only compact long dead pauses (>220 ms)
             if spans and (s_samp - spans[-1][1]) < int(0.220 * sr):
                 spans[-1] = (spans[-1][0], e_samp)
             else:
