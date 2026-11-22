@@ -7,7 +7,7 @@ name = "mimic5"
 version = "0.1.4"
 description = "Mimic-5 — a real-time voice-chat ransom note. Listens to a lobby, slices what people say into word clips, and re-stitches those clips into whatever you type (or say) through a virtual microphone. No TTS model, no GPU, no cloud."
 readme = "README.md"
-license = { text = "MIT" }
+license = { text = "GPL-3.0-or-later" }
 requires-python = ">=3.11"
 authors = [{ name = "5ivesaw" }]
 keywords = ["voice chat", "concatenative synthesis", "unit selection", "vrchat", "discord", "audio", "prank", "tts"]
@@ -16,7 +16,7 @@ classifiers = [
   "Environment :: Console",
   "Environment :: X11 Applications :: Qt",
   "Intended Audience :: End Users/Desktop",
-  "License :: OSI Approved :: MIT License",
+  "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
   "Operating System :: Microsoft :: Windows",
   "Operating System :: POSIX :: Linux",
   "Programming Language :: Python :: 3",
